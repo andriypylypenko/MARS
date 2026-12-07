@@ -1,0 +1,12 @@
+# Text files are stored with LF in the repo
+* text=auto
+*.sql   text eol=lf
+*.md    text
+*.ps1   text
+*.py    text eol=lf
+*.docx  binary
+*.pdf   binary
+# Simulation documents: stored byte-for-byte, never EOL-converted, so their
+# SHA-256 (artifacts/MANIFEST.sha256, 301/102.source_sha256) stays valid on every machine
+artifacts/** -text
+artifacts/MANIFEST.sha256 text eol=lf

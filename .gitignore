@@ -1,25 +1,24 @@
-# Secrets
+# Secrets (DB credentials live in %APPDATA%\postgresql\pgpass.conf, never here)
 .env
+*.pgpass
+pgpass.conf
 
 # Python
 __pycache__/
 *.pyc
 venv/
+.venv/
 
-# IDE
+# IDE / OS
 .vscode/
 .idea/
-
-# Runtime outputs
-runtime/**/output/
-runtime/**/processed/
-
-# OS
 Thumbs.db
 .DS_Store
 
-# DB dumps
-runtime/db_backups/*.sql
+# Backup routine logs
+backup-logs/
 
-# PDFs and source docs
+# Reference PDFs (IFRS illustrative statements etc.) stay out of the repo;
+# simulation documents in artifacts/ are tracked
 *.pdf
+!artifacts/**/*.pdf
