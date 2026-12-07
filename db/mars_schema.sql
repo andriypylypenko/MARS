@@ -2,10 +2,10 @@
 -- PostgreSQL database dump
 --
 
-\restrict bDDWb3XiGeN28BMkQpPxveU3fAV9pNMarPNhlV5BZlGk0eGVTd3AcxdJSoQQ4Wq
+\restrict MARS
 
--- Dumped from database version 18.3
--- Dumped by pg_dump version 18.3
+-- Dumped from database version 18.7 (Ubuntu 18.7-1.pgdg24.04+5)
+-- Dumped by pg_dump version 18.7 (Ubuntu 18.7-1.pgdg24.04+5)
 
 SET statement_timeout = 0;
 SET lock_timeout = 0;
@@ -20,22 +20,18 @@ SET client_min_messages = warning;
 SET row_security = off;
 
 --
--- Name: audit; Type: SCHEMA; Schema: -; Owner: postgres
+-- Name: audit; Type: SCHEMA; Schema: -; Owner: -
 --
 
 CREATE SCHEMA audit;
 
 
-ALTER SCHEMA audit OWNER TO postgres;
-
 --
--- Name: global; Type: SCHEMA; Schema: -; Owner: postgres
+-- Name: global; Type: SCHEMA; Schema: -; Owner: -
 --
 
 CREATE SCHEMA global;
 
-
-ALTER SCHEMA global OWNER TO postgres;
 
 --
 -- Name: btree_gin; Type: EXTENSION; Schema: -; Owner: -
@@ -45,7 +41,7 @@ CREATE EXTENSION IF NOT EXISTS btree_gin WITH SCHEMA public;
 
 
 --
--- Name: EXTENSION btree_gin; Type: COMMENT; Schema: -; Owner: 
+-- Name: EXTENSION btree_gin; Type: COMMENT; Schema: -; Owner: -
 --
 
 COMMENT ON EXTENSION btree_gin IS 'support for indexing common datatypes in GIN';
@@ -59,14 +55,14 @@ CREATE EXTENSION IF NOT EXISTS pg_trgm WITH SCHEMA public;
 
 
 --
--- Name: EXTENSION pg_trgm; Type: COMMENT; Schema: -; Owner: 
+-- Name: EXTENSION pg_trgm; Type: COMMENT; Schema: -; Owner: -
 --
 
 COMMENT ON EXTENSION pg_trgm IS 'text similarity measurement and index searching based on trigrams';
 
 
 --
--- Name: fn_log_mutation(); Type: FUNCTION; Schema: audit; Owner: postgres
+-- Name: fn_log_mutation(); Type: FUNCTION; Schema: audit; Owner: -
 --
 
 CREATE FUNCTION audit.fn_log_mutation() RETURNS trigger
@@ -109,10 +105,8 @@ END;
 $$;
 
 
-ALTER FUNCTION audit.fn_log_mutation() OWNER TO postgres;
-
 --
--- Name: fn_generate_primitives(); Type: FUNCTION; Schema: global; Owner: postgres
+-- Name: fn_generate_primitives(); Type: FUNCTION; Schema: global; Owner: -
 --
 
 CREATE FUNCTION global.fn_generate_primitives() RETURNS trigger
@@ -166,7 +160,7 @@ BEGIN
             VALUES
                 (NEW.event_id, NEW.entity_id, v_direction,
                  NEW.amount, NEW.currency_code,
-                 NEW.valid_time, now(),
+                 NEW.valid_time, NEW.assertion_time,
                  v_line.coa_id, v_line.line_description, NEW.event_type,
                  NEW.scenario_id);
 
@@ -206,7 +200,7 @@ BEGIN
                 VALUES
                     (NEW.event_id, NEW.entity_id, v_direction,
                      v_amount, NEW.currency_code,
-                     NEW.valid_time, now(),
+                     NEW.valid_time, NEW.assertion_time,
                      v_coa_id,
                      v_line.line_description || ' [alloc ' || v_alloc.allocation_pct || ']',
                      NEW.event_type,
@@ -220,10 +214,62 @@ END;
 $$;
 
 
-ALTER FUNCTION global.fn_generate_primitives() OWNER TO postgres;
+--
+-- Name: fn_get_budget_rate(character, character, date); Type: FUNCTION; Schema: global; Owner: -
+--
+
+CREATE FUNCTION global.fn_get_budget_rate(p_base character, p_quote character, p_date date) RETURNS numeric
+    LANGUAGE plpgsql
+    AS $$
+DECLARE v_rate numeric;
+BEGIN
+    IF TRIM(p_base) = TRIM(p_quote) THEN RETURN 1.0; END IF;
+    IF p_base IS NULL OR p_quote IS NULL OR p_date IS NULL THEN
+        RAISE EXCEPTION 'fn_get_budget_rate: NULL input — base=%, quote=%, date=%', p_base, p_quote, p_date;
+    END IF;
+
+    -- direct budget rate, carry-forward (latest anchor on/before date)
+    SELECT exchange_rate INTO v_rate
+    FROM global."401_ref_exchange_rates"
+    WHERE rate_code = 'rate_budget'
+      AND base_currency = p_base AND quote_currency = p_quote
+      AND rate_timestamp::date <= p_date
+    ORDER BY rate_timestamp DESC LIMIT 1;
+    IF FOUND THEN RETURN v_rate; END IF;
+
+    -- inverse budget rate, carry-forward (e.g. UAH→USD from USD/UAH)
+    SELECT ROUND(1.0 / exchange_rate, 10) INTO v_rate
+    FROM global."401_ref_exchange_rates"
+    WHERE rate_code = 'rate_budget'
+      AND base_currency = p_quote AND quote_currency = p_base
+      AND exchange_rate > 0
+      AND rate_timestamp::date <= p_date
+    ORDER BY rate_timestamp DESC LIMIT 1;
+    IF FOUND THEN RETURN v_rate; END IF;
+
+    -- forward-fill (earliest anchor) for dates before the series starts
+    SELECT exchange_rate INTO v_rate
+    FROM global."401_ref_exchange_rates"
+    WHERE rate_code = 'rate_budget'
+      AND base_currency = p_base AND quote_currency = p_quote
+    ORDER BY rate_timestamp ASC LIMIT 1;
+    IF FOUND THEN RETURN v_rate; END IF;
+
+    SELECT ROUND(1.0 / exchange_rate, 10) INTO v_rate
+    FROM global."401_ref_exchange_rates"
+    WHERE rate_code = 'rate_budget'
+      AND base_currency = p_quote AND quote_currency = p_base
+      AND exchange_rate > 0
+    ORDER BY rate_timestamp ASC LIMIT 1;
+    IF FOUND THEN RETURN v_rate; END IF;
+
+    RAISE EXCEPTION 'No rate_budget rate for %/% near %', p_base, p_quote, p_date;
+END;
+$$;
+
 
 --
--- Name: fn_get_exchange_rate(character, character, date); Type: FUNCTION; Schema: global; Owner: postgres
+-- Name: fn_get_exchange_rate(character, character, date); Type: FUNCTION; Schema: global; Owner: -
 --
 
 CREATE FUNCTION global.fn_get_exchange_rate(p_base character, p_quote character, p_date date) RETURNS numeric
@@ -342,10 +388,8 @@ END;
 $$;
 
 
-ALTER FUNCTION global.fn_get_exchange_rate(p_base character, p_quote character, p_date date) OWNER TO postgres;
-
 --
--- Name: fn_is_entity_position(bigint); Type: FUNCTION; Schema: global; Owner: postgres
+-- Name: fn_is_entity_position(bigint); Type: FUNCTION; Schema: global; Owner: -
 --
 
 CREATE FUNCTION global.fn_is_entity_position(p_position_id bigint) RETURNS boolean
@@ -362,17 +406,15 @@ END;
 $$;
 
 
-ALTER FUNCTION global.fn_is_entity_position(p_position_id bigint) OWNER TO postgres;
-
 --
--- Name: FUNCTION fn_is_entity_position(p_position_id bigint); Type: COMMENT; Schema: global; Owner: postgres
+-- Name: FUNCTION fn_is_entity_position(p_position_id bigint); Type: COMMENT; Schema: global; Owner: -
 --
 
 COMMENT ON FUNCTION global.fn_is_entity_position(p_position_id bigint) IS 'Returns true if the given position_id exists in gd_027_positions with position_class = ''entity_position''. Used in CHECK constraint on gd_026_teammembers.entity_position_id. STABLE — result depends on current registry contents.';
 
 
 --
--- Name: fn_is_project_position(bigint); Type: FUNCTION; Schema: global; Owner: postgres
+-- Name: fn_is_project_position(bigint); Type: FUNCTION; Schema: global; Owner: -
 --
 
 CREATE FUNCTION global.fn_is_project_position(p_position_id bigint) RETURNS boolean
@@ -389,17 +431,15 @@ END;
 $$;
 
 
-ALTER FUNCTION global.fn_is_project_position(p_position_id bigint) OWNER TO postgres;
-
 --
--- Name: FUNCTION fn_is_project_position(p_position_id bigint); Type: COMMENT; Schema: global; Owner: postgres
+-- Name: FUNCTION fn_is_project_position(p_position_id bigint); Type: COMMENT; Schema: global; Owner: -
 --
 
 COMMENT ON FUNCTION global.fn_is_project_position(p_position_id bigint) IS 'Returns true if the given position_id exists in gd_027_positions with position_class = ''project_position''. Used in CHECK constraint on gd_026_teammembers.project_position_id. STABLE — result depends on current registry contents.';
 
 
 --
--- Name: fn_is_valid_commit_status(character varying); Type: FUNCTION; Schema: global; Owner: postgres
+-- Name: fn_is_valid_commit_status(character varying); Type: FUNCTION; Schema: global; Owner: -
 --
 
 CREATE FUNCTION global.fn_is_valid_commit_status(p_status_code character varying) RETURNS boolean
@@ -415,17 +455,15 @@ END;
 $$;
 
 
-ALTER FUNCTION global.fn_is_valid_commit_status(p_status_code character varying) OWNER TO postgres;
-
 --
--- Name: FUNCTION fn_is_valid_commit_status(p_status_code character varying); Type: COMMENT; Schema: global; Owner: postgres
+-- Name: FUNCTION fn_is_valid_commit_status(p_status_code character varying); Type: COMMENT; Schema: global; Owner: -
 --
 
 COMMENT ON FUNCTION global.fn_is_valid_commit_status(p_status_code character varying) IS 'Returns true if p_status_code exists in gd_007_status_registry for status_type = ''commit_status''. Used in CHECK constraint on gd_006_commit_records.commit_status. Declared STABLE — result depends on current registry contents, not solely on the argument.';
 
 
 --
--- Name: fn_is_valid_event_status(character varying); Type: FUNCTION; Schema: global; Owner: postgres
+-- Name: fn_is_valid_event_status(character varying); Type: FUNCTION; Schema: global; Owner: -
 --
 
 CREATE FUNCTION global.fn_is_valid_event_status(p_status_code character varying) RETURNS boolean
@@ -441,17 +479,15 @@ END;
 $$;
 
 
-ALTER FUNCTION global.fn_is_valid_event_status(p_status_code character varying) OWNER TO postgres;
-
 --
--- Name: FUNCTION fn_is_valid_event_status(p_status_code character varying); Type: COMMENT; Schema: global; Owner: postgres
+-- Name: FUNCTION fn_is_valid_event_status(p_status_code character varying); Type: COMMENT; Schema: global; Owner: -
 --
 
 COMMENT ON FUNCTION global.fn_is_valid_event_status(p_status_code character varying) IS 'Returns true if p_status_code exists in gd_007_status_registry for status_type = ''event_status''. Used in CHECK constraint on gd_001_events.event_status. Declared STABLE — result depends on current registry contents, not solely on the argument.';
 
 
 --
--- Name: fn_is_valid_position_superior(bigint, text, bigint, bigint); Type: FUNCTION; Schema: global; Owner: postgres
+-- Name: fn_is_valid_position_superior(bigint, text, bigint, bigint); Type: FUNCTION; Schema: global; Owner: -
 --
 
 CREATE FUNCTION global.fn_is_valid_position_superior(p_superior_id bigint, p_class text, p_project_id bigint, p_entity_id bigint) RETURNS boolean
@@ -476,17 +512,15 @@ END;
 $$;
 
 
-ALTER FUNCTION global.fn_is_valid_position_superior(p_superior_id bigint, p_class text, p_project_id bigint, p_entity_id bigint) OWNER TO postgres;
-
 --
--- Name: FUNCTION fn_is_valid_position_superior(p_superior_id bigint, p_class text, p_project_id bigint, p_entity_id bigint); Type: COMMENT; Schema: global; Owner: postgres
+-- Name: FUNCTION fn_is_valid_position_superior(p_superior_id bigint, p_class text, p_project_id bigint, p_entity_id bigint); Type: COMMENT; Schema: global; Owner: -
 --
 
 COMMENT ON FUNCTION global.fn_is_valid_position_superior(p_superior_id bigint, p_class text, p_project_id bigint, p_entity_id bigint) IS 'Validates that position_superior_id references a position with the same class and same scope context (same project, same entity, or both universal). Prevents cross-project and cross-entity hierarchy contamination. STABLE.';
 
 
 --
--- Name: fn_is_valid_scenario_status(character varying); Type: FUNCTION; Schema: global; Owner: postgres
+-- Name: fn_is_valid_scenario_status(character varying); Type: FUNCTION; Schema: global; Owner: -
 --
 
 CREATE FUNCTION global.fn_is_valid_scenario_status(p_status_code character varying) RETURNS boolean
@@ -503,10 +537,8 @@ END;
 $$;
 
 
-ALTER FUNCTION global.fn_is_valid_scenario_status(p_status_code character varying) OWNER TO postgres;
-
 --
--- Name: FUNCTION fn_is_valid_scenario_status(p_status_code character varying); Type: COMMENT; Schema: global; Owner: postgres
+-- Name: FUNCTION fn_is_valid_scenario_status(p_status_code character varying); Type: COMMENT; Schema: global; Owner: -
 --
 
 COMMENT ON FUNCTION global.fn_is_valid_scenario_status(p_status_code character varying) IS 'Returns true if p_status_code exists in gd_007_status_registry for status_type = ''scenario_status''. STABLE.';
@@ -517,7 +549,7 @@ SET default_tablespace = '';
 SET default_table_access_method = heap;
 
 --
--- Name: log; Type: TABLE; Schema: audit; Owner: postgres
+-- Name: log; Type: TABLE; Schema: audit; Owner: -
 --
 
 CREATE TABLE audit.log (
@@ -532,10 +564,8 @@ CREATE TABLE audit.log (
 );
 
 
-ALTER TABLE audit.log OWNER TO postgres;
-
 --
--- Name: log_log_id_seq; Type: SEQUENCE; Schema: audit; Owner: postgres
+-- Name: log_log_id_seq; Type: SEQUENCE; Schema: audit; Owner: -
 --
 
 ALTER TABLE audit.log ALTER COLUMN log_id ADD GENERATED ALWAYS AS IDENTITY (
@@ -549,7 +579,7 @@ ALTER TABLE audit.log ALTER COLUMN log_id ADD GENERATED ALWAYS AS IDENTITY (
 
 
 --
--- Name: 001_core_entities; Type: TABLE; Schema: global; Owner: postgres
+-- Name: 001_core_entities; Type: TABLE; Schema: global; Owner: -
 --
 
 CREATE TABLE global."001_core_entities" (
@@ -568,87 +598,85 @@ CREATE TABLE global."001_core_entities" (
 );
 
 
-ALTER TABLE global."001_core_entities" OWNER TO postgres;
-
 --
--- Name: TABLE "001_core_entities"; Type: COMMENT; Schema: global; Owner: postgres
+-- Name: TABLE "001_core_entities"; Type: COMMENT; Schema: global; Owner: -
 --
 
 COMMENT ON TABLE global."001_core_entities" IS 'Canonical registry of organizational entities participating in deterministic replay, governance reconstruction and operational interpretation.';
 
 
 --
--- Name: COLUMN "001_core_entities".entity_id; Type: COMMENT; Schema: global; Owner: postgres
+-- Name: COLUMN "001_core_entities".entity_id; Type: COMMENT; Schema: global; Owner: -
 --
 
 COMMENT ON COLUMN global."001_core_entities".entity_id IS 'Stable internal identity of organizational entity.';
 
 
 --
--- Name: COLUMN "001_core_entities".entity_reg_number; Type: COMMENT; Schema: global; Owner: postgres
+-- Name: COLUMN "001_core_entities".entity_reg_number; Type: COMMENT; Schema: global; Owner: -
 --
 
 COMMENT ON COLUMN global."001_core_entities".entity_reg_number IS 'Canonical registration identifier assigned to organizational entity.';
 
 
 --
--- Name: COLUMN "001_core_entities".country_code; Type: COMMENT; Schema: global; Owner: postgres
+-- Name: COLUMN "001_core_entities".country_code; Type: COMMENT; Schema: global; Owner: -
 --
 
 COMMENT ON COLUMN global."001_core_entities".country_code IS 'Jurisdictional country code associated with organizational entity registration.';
 
 
 --
--- Name: COLUMN "001_core_entities".legal_name; Type: COMMENT; Schema: global; Owner: postgres
+-- Name: COLUMN "001_core_entities".legal_name; Type: COMMENT; Schema: global; Owner: -
 --
 
 COMMENT ON COLUMN global."001_core_entities".legal_name IS 'Official legal designation of organizational entity.';
 
 
 --
--- Name: COLUMN "001_core_entities".normalized_name; Type: COMMENT; Schema: global; Owner: postgres
+-- Name: COLUMN "001_core_entities".normalized_name; Type: COMMENT; Schema: global; Owner: -
 --
 
 COMMENT ON COLUMN global."001_core_entities".normalized_name IS 'Normalized searchable representation of organizational entity name used for deterministic matching and deduplication.';
 
 
 --
--- Name: COLUMN "001_core_entities".tax_id; Type: COMMENT; Schema: global; Owner: postgres
+-- Name: COLUMN "001_core_entities".tax_id; Type: COMMENT; Schema: global; Owner: -
 --
 
 COMMENT ON COLUMN global."001_core_entities".tax_id IS 'Jurisdictional taxpayer identification reference of organizational entity.';
 
 
 --
--- Name: COLUMN "001_core_entities".vat_id; Type: COMMENT; Schema: global; Owner: postgres
+-- Name: COLUMN "001_core_entities".vat_id; Type: COMMENT; Schema: global; Owner: -
 --
 
 COMMENT ON COLUMN global."001_core_entities".vat_id IS 'Jurisdictional VAT registration reference of organizational entity.';
 
 
 --
--- Name: COLUMN "001_core_entities".legal_address; Type: COMMENT; Schema: global; Owner: postgres
+-- Name: COLUMN "001_core_entities".legal_address; Type: COMMENT; Schema: global; Owner: -
 --
 
 COMMENT ON COLUMN global."001_core_entities".legal_address IS 'Registered legal address of organizational entity.';
 
 
 --
--- Name: COLUMN "001_core_entities".valid_from; Type: COMMENT; Schema: global; Owner: postgres
+-- Name: COLUMN "001_core_entities".valid_from; Type: COMMENT; Schema: global; Owner: -
 --
 
 COMMENT ON COLUMN global."001_core_entities".valid_from IS 'Beginning of organizational entity applicability interval.';
 
 
 --
--- Name: COLUMN "001_core_entities".valid_to; Type: COMMENT; Schema: global; Owner: postgres
+-- Name: COLUMN "001_core_entities".valid_to; Type: COMMENT; Schema: global; Owner: -
 --
 
 COMMENT ON COLUMN global."001_core_entities".valid_to IS 'End of organizational entity applicability interval.';
 
 
 --
--- Name: 002_core_people; Type: TABLE; Schema: global; Owner: postgres
+-- Name: 002_core_people; Type: TABLE; Schema: global; Owner: -
 --
 
 CREATE TABLE global."002_core_people" (
@@ -663,73 +691,71 @@ CREATE TABLE global."002_core_people" (
 );
 
 
-ALTER TABLE global."002_core_people" OWNER TO postgres;
-
 --
--- Name: TABLE "002_core_people"; Type: COMMENT; Schema: global; Owner: postgres
+-- Name: TABLE "002_core_people"; Type: COMMENT; Schema: global; Owner: -
 --
 
 COMMENT ON TABLE global."002_core_people" IS 'Canonical registry of real-world persons participating in organizational reconstruction and governance relations.';
 
 
 --
--- Name: COLUMN "002_core_people".person_id; Type: COMMENT; Schema: global; Owner: postgres
+-- Name: COLUMN "002_core_people".person_id; Type: COMMENT; Schema: global; Owner: -
 --
 
 COMMENT ON COLUMN global."002_core_people".person_id IS 'Stable internal identity of person record.';
 
 
 --
--- Name: COLUMN "002_core_people".person_code; Type: COMMENT; Schema: global; Owner: postgres
+-- Name: COLUMN "002_core_people".person_code; Type: COMMENT; Schema: global; Owner: -
 --
 
 COMMENT ON COLUMN global."002_core_people".person_code IS 'Canonical external or organizational identifier of person.';
 
 
 --
--- Name: COLUMN "002_core_people".first_name; Type: COMMENT; Schema: global; Owner: postgres
+-- Name: COLUMN "002_core_people".first_name; Type: COMMENT; Schema: global; Owner: -
 --
 
 COMMENT ON COLUMN global."002_core_people".first_name IS 'Registered first name of person.';
 
 
 --
--- Name: COLUMN "002_core_people".middle_name; Type: COMMENT; Schema: global; Owner: postgres
+-- Name: COLUMN "002_core_people".middle_name; Type: COMMENT; Schema: global; Owner: -
 --
 
 COMMENT ON COLUMN global."002_core_people".middle_name IS 'Registered middle name of person.';
 
 
 --
--- Name: COLUMN "002_core_people".last_name; Type: COMMENT; Schema: global; Owner: postgres
+-- Name: COLUMN "002_core_people".last_name; Type: COMMENT; Schema: global; Owner: -
 --
 
 COMMENT ON COLUMN global."002_core_people".last_name IS 'Registered last name of person.';
 
 
 --
--- Name: COLUMN "002_core_people".tax_id; Type: COMMENT; Schema: global; Owner: postgres
+-- Name: COLUMN "002_core_people".tax_id; Type: COMMENT; Schema: global; Owner: -
 --
 
 COMMENT ON COLUMN global."002_core_people".tax_id IS 'Jurisdictional taxpayer or national identification reference of person.';
 
 
 --
--- Name: COLUMN "002_core_people".date_of_birth; Type: COMMENT; Schema: global; Owner: postgres
+-- Name: COLUMN "002_core_people".date_of_birth; Type: COMMENT; Schema: global; Owner: -
 --
 
 COMMENT ON COLUMN global."002_core_people".date_of_birth IS 'Declared date of birth of person.';
 
 
 --
--- Name: COLUMN "002_core_people".country_code; Type: COMMENT; Schema: global; Owner: postgres
+-- Name: COLUMN "002_core_people".country_code; Type: COMMENT; Schema: global; Owner: -
 --
 
 COMMENT ON COLUMN global."002_core_people".country_code IS 'Canonical country code associated with person record.';
 
 
 --
--- Name: 003_core_projects; Type: TABLE; Schema: global; Owner: postgres
+-- Name: 003_core_projects; Type: TABLE; Schema: global; Owner: -
 --
 
 CREATE TABLE global."003_core_projects" (
@@ -744,31 +770,29 @@ CREATE TABLE global."003_core_projects" (
 );
 
 
-ALTER TABLE global."003_core_projects" OWNER TO postgres;
-
 --
--- Name: TABLE "003_core_projects"; Type: COMMENT; Schema: global; Owner: postgres
+-- Name: TABLE "003_core_projects"; Type: COMMENT; Schema: global; Owner: -
 --
 
 COMMENT ON TABLE global."003_core_projects" IS 'Project registry. Each row represents a named organizational project. Referenced by gd_026_teammembers for project allocation tracking.';
 
 
 --
--- Name: COLUMN "003_core_projects".project_code; Type: COMMENT; Schema: global; Owner: postgres
+-- Name: COLUMN "003_core_projects".project_code; Type: COMMENT; Schema: global; Owner: -
 --
 
 COMMENT ON COLUMN global."003_core_projects".project_code IS 'Short stable human-readable code (e.g. ''Astra'', ''Delta'').';
 
 
 --
--- Name: COLUMN "003_core_projects".project_owner_arrangement_id; Type: COMMENT; Schema: global; Owner: postgres
+-- Name: COLUMN "003_core_projects".project_owner_arrangement_id; Type: COMMENT; Schema: global; Owner: -
 --
 
 COMMENT ON COLUMN global."003_core_projects".project_owner_arrangement_id IS 'The specific team member arrangement of the person responsible for this project. References gd_026_teammembers — ownership is attributed to a person in their organizational capacity, not merely as a natural person. Nullable: set to NULL when creating the project, updated once the owner arrangement record exists.';
 
 
 --
--- Name: 101_gov_identities; Type: TABLE; Schema: global; Owner: postgres
+-- Name: 101_gov_identities; Type: TABLE; Schema: global; Owner: -
 --
 
 CREATE TABLE global."101_gov_identities" (
@@ -782,29 +806,27 @@ CREATE TABLE global."101_gov_identities" (
     identity_description text,
     created_by_identity_id bigint,
     person_id bigint,
-    CONSTRAINT gd_008_governance_identities_identity_type_chk CHECK (((identity_type)::text = ANY ((ARRAY['human_controller'::character varying, 'system'::character varying, 'auditor'::character varying, 'external'::character varying])::text[]))),
+    CONSTRAINT gd_008_governance_identities_identity_type_chk CHECK (((identity_type)::text = ANY (ARRAY[('human_controller'::character varying)::text, ('system'::character varying)::text, ('auditor'::character varying)::text, ('external'::character varying)::text]))),
     CONSTRAINT gd_013_governance_identities_valid_range_chk CHECK ((valid_to >= valid_from))
 );
 
 
-ALTER TABLE global."101_gov_identities" OWNER TO postgres;
-
 --
--- Name: COLUMN "101_gov_identities".identity_type; Type: COMMENT; Schema: global; Owner: postgres
+-- Name: COLUMN "101_gov_identities".identity_type; Type: COMMENT; Schema: global; Owner: -
 --
 
 COMMENT ON COLUMN global."101_gov_identities".identity_type IS 'Category of governance identity. human_controller: primary governance authority with independent commit rights. system: automated service identity (AI, data pipelines, scheduled processes). auditor: read and disclosure access, no commit authority. external: outside party authorized to receive disclosures. Authority gradient within human_controller population is managed via gd_022_delegations — identity_type records category, not current scope.';
 
 
 --
--- Name: COLUMN "101_gov_identities".created_by_identity_id; Type: COMMENT; Schema: global; Owner: postgres
+-- Name: COLUMN "101_gov_identities".created_by_identity_id; Type: COMMENT; Schema: global; Owner: -
 --
 
 COMMENT ON COLUMN global."101_gov_identities".created_by_identity_id IS 'Governance identity that created this record. Self-referencing FK. NULL only on the bootstrap genesis record — the organizational trust anchor that has no authority predecessor within the system. All subsequent governance identity records must reference an existing identity. This is a governance traceability field, not merely an audit convenience field.';
 
 
 --
--- Name: 102_gov_proposals; Type: TABLE; Schema: global; Owner: postgres
+-- Name: 102_gov_proposals; Type: TABLE; Schema: global; Owner: -
 --
 
 CREATE TABLE global."102_gov_proposals" (
@@ -822,115 +844,122 @@ CREATE TABLE global."102_gov_proposals" (
     reviewed_at timestamp with time zone,
     review_notes text,
     superseded_by bigint,
+    source_sha256 text,
     CONSTRAINT gd_021_proposals_proposal_status_chk CHECK ((proposal_status = ANY (ARRAY['pending'::text, 'approved'::text, 'rejected'::text, 'superseded'::text, 'archived'::text]))),
     CONSTRAINT gd_021_proposals_proposal_type_chk CHECK ((proposal_type = ANY (ARRAY['corrective'::text, 'governance'::text, 'disclosure'::text, 'analytical'::text, 'operational'::text]))),
     CONSTRAINT gd_021_proposals_review_consistency_chk CHECK ((((reviewed_by IS NULL) AND (reviewed_at IS NULL)) OR ((reviewed_by IS NOT NULL) AND (reviewed_at IS NOT NULL)))),
+    CONSTRAINT gd_021_proposals_source_sha256_fmt_chk CHECK (((source_sha256 IS NULL) OR (source_sha256 ~ '^[0-9a-f]{64}$'::text))),
     CONSTRAINT gd_021_proposals_source_type_chk CHECK ((source_type = ANY (ARRAY['ai_analysis'::text, 'anomaly_detection'::text, 'replay_analysis'::text, 'scenario_analysis'::text, 'governance_escalation'::text, 'disclosure_review'::text, 'manual'::text])))
 );
 
 
-ALTER TABLE global."102_gov_proposals" OWNER TO postgres;
-
 --
--- Name: TABLE "102_gov_proposals"; Type: COMMENT; Schema: global; Owner: postgres
+-- Name: TABLE "102_gov_proposals"; Type: COMMENT; Schema: global; Owner: -
 --
 
 COMMENT ON TABLE global."102_gov_proposals" IS 'Canonical landing zone for governance-reviewable candidate organizational mutations. Non-authoritative until governance-recognized authoritative commit occurs. Interim structure: proposal_payload is JSONB pending stabilization of per-category typed schemas.';
 
 
 --
--- Name: COLUMN "102_gov_proposals".proposal_type; Type: COMMENT; Schema: global; Owner: postgres
+-- Name: COLUMN "102_gov_proposals".proposal_type; Type: COMMENT; Schema: global; Owner: -
 --
 
 COMMENT ON COLUMN global."102_gov_proposals".proposal_type IS 'Category of mutation being proposed. Governs interpretation of proposal_payload.';
 
 
 --
--- Name: COLUMN "102_gov_proposals".proposal_status; Type: COMMENT; Schema: global; Owner: postgres
+-- Name: COLUMN "102_gov_proposals".proposal_status; Type: COMMENT; Schema: global; Owner: -
 --
 
 COMMENT ON COLUMN global."102_gov_proposals".proposal_status IS 'Lifecycle state. Proposals move from pending → approved/rejected/superseded.';
 
 
 --
--- Name: COLUMN "102_gov_proposals".source_type; Type: COMMENT; Schema: global; Owner: postgres
+-- Name: COLUMN "102_gov_proposals".source_type; Type: COMMENT; Schema: global; Owner: -
 --
 
 COMMENT ON COLUMN global."102_gov_proposals".source_type IS 'What produced this proposal — AI pipeline, escalation, manual, etc.';
 
 
 --
--- Name: COLUMN "102_gov_proposals".source_ref; Type: COMMENT; Schema: global; Owner: postgres
+-- Name: COLUMN "102_gov_proposals".source_ref; Type: COMMENT; Schema: global; Owner: -
 --
 
 COMMENT ON COLUMN global."102_gov_proposals".source_ref IS 'Free-text reference to the specific source artifact or process run.';
 
 
 --
--- Name: COLUMN "102_gov_proposals".entity_id; Type: COMMENT; Schema: global; Owner: postgres
+-- Name: COLUMN "102_gov_proposals".entity_id; Type: COMMENT; Schema: global; Owner: -
 --
 
 COMMENT ON COLUMN global."102_gov_proposals".entity_id IS 'Organizational entity this proposal concerns. Nullable — not all proposals are entity-scoped.';
 
 
 --
--- Name: COLUMN "102_gov_proposals".scenario_id; Type: COMMENT; Schema: global; Owner: postgres
+-- Name: COLUMN "102_gov_proposals".scenario_id; Type: COMMENT; Schema: global; Owner: -
 --
 
 COMMENT ON COLUMN global."102_gov_proposals".scenario_id IS 'Scenario context when proposal derives from scenario projection analysis.';
 
 
 --
--- Name: COLUMN "102_gov_proposals".proposal_description; Type: COMMENT; Schema: global; Owner: postgres
+-- Name: COLUMN "102_gov_proposals".proposal_description; Type: COMMENT; Schema: global; Owner: -
 --
 
 COMMENT ON COLUMN global."102_gov_proposals".proposal_description IS 'Human-readable statement of what is being proposed and the basis for it.';
 
 
 --
--- Name: COLUMN "102_gov_proposals".proposal_payload; Type: COMMENT; Schema: global; Owner: postgres
+-- Name: COLUMN "102_gov_proposals".proposal_payload; Type: COMMENT; Schema: global; Owner: -
 --
 
 COMMENT ON COLUMN global."102_gov_proposals".proposal_payload IS 'Structured mutation details. Shape varies by proposal_type. Interim JSONB — to be replaced by typed per-category structures once payload schemas are confirmed stable.';
 
 
 --
--- Name: COLUMN "102_gov_proposals".generated_by; Type: COMMENT; Schema: global; Owner: postgres
+-- Name: COLUMN "102_gov_proposals".generated_by; Type: COMMENT; Schema: global; Owner: -
 --
 
 COMMENT ON COLUMN global."102_gov_proposals".generated_by IS 'Identity of the actor or system that generated this proposal.';
 
 
 --
--- Name: COLUMN "102_gov_proposals".reviewed_by; Type: COMMENT; Schema: global; Owner: postgres
+-- Name: COLUMN "102_gov_proposals".reviewed_by; Type: COMMENT; Schema: global; Owner: -
 --
 
 COMMENT ON COLUMN global."102_gov_proposals".reviewed_by IS 'Governance identity that reviewed this proposal. Null until reviewed.';
 
 
 --
--- Name: COLUMN "102_gov_proposals".reviewed_at; Type: COMMENT; Schema: global; Owner: postgres
+-- Name: COLUMN "102_gov_proposals".reviewed_at; Type: COMMENT; Schema: global; Owner: -
 --
 
 COMMENT ON COLUMN global."102_gov_proposals".reviewed_at IS 'Timestamp of governance review. Null until reviewed.';
 
 
 --
--- Name: COLUMN "102_gov_proposals".review_notes; Type: COMMENT; Schema: global; Owner: postgres
+-- Name: COLUMN "102_gov_proposals".review_notes; Type: COMMENT; Schema: global; Owner: -
 --
 
 COMMENT ON COLUMN global."102_gov_proposals".review_notes IS 'Reviewer commentary — rationale for approval, rejection, or conditions.';
 
 
 --
--- Name: COLUMN "102_gov_proposals".superseded_by; Type: COMMENT; Schema: global; Owner: postgres
+-- Name: COLUMN "102_gov_proposals".superseded_by; Type: COMMENT; Schema: global; Owner: -
 --
 
 COMMENT ON COLUMN global."102_gov_proposals".superseded_by IS 'References the proposal that supersedes this one. Superseded proposals remain reconstructable per additive correction doctrine.';
 
 
 --
--- Name: 103_gov_delegations; Type: TABLE; Schema: global; Owner: postgres
+-- Name: COLUMN "102_gov_proposals".source_sha256; Type: COMMENT; Schema: global; Owner: -
+--
+
+COMMENT ON COLUMN global."102_gov_proposals".source_sha256 IS 'Optional SHA-256 (lowercase hex) of the source artifact in source_ref.';
+
+
+--
+-- Name: 103_gov_delegations; Type: TABLE; Schema: global; Owner: -
 --
 
 CREATE TABLE global."103_gov_delegations" (
@@ -952,80 +981,78 @@ CREATE TABLE global."103_gov_delegations" (
 );
 
 
-ALTER TABLE global."103_gov_delegations" OWNER TO postgres;
-
 --
--- Name: TABLE "103_gov_delegations"; Type: COMMENT; Schema: global; Owner: postgres
+-- Name: TABLE "103_gov_delegations"; Type: COMMENT; Schema: global; Owner: -
 --
 
 COMMENT ON TABLE global."103_gov_delegations" IS 'Canonical registry of governance delegations per Doc 21 §6. Delegation represents bounded governance-authorized transfer of limited authority scope. Delegations are explicit, revocable, temporally scoped, reconstructable, and non-inheritable. Expired and revoked delegations are never deleted — historical reconstructability must be preserved.';
 
 
 --
--- Name: COLUMN "103_gov_delegations".delegator_id; Type: COMMENT; Schema: global; Owner: postgres
+-- Name: COLUMN "103_gov_delegations".delegator_id; Type: COMMENT; Schema: global; Owner: -
 --
 
 COMMENT ON COLUMN global."103_gov_delegations".delegator_id IS 'Governance identity issuing the delegation. Must hold the authority being delegated at time of issuance.';
 
 
 --
--- Name: COLUMN "103_gov_delegations".delegatee_id; Type: COMMENT; Schema: global; Owner: postgres
+-- Name: COLUMN "103_gov_delegations".delegatee_id; Type: COMMENT; Schema: global; Owner: -
 --
 
 COMMENT ON COLUMN global."103_gov_delegations".delegatee_id IS 'Governance identity receiving the delegation. Cannot be the same as delegator_id.';
 
 
 --
--- Name: COLUMN "103_gov_delegations".delegation_scope; Type: COMMENT; Schema: global; Owner: postgres
+-- Name: COLUMN "103_gov_delegations".delegation_scope; Type: COMMENT; Schema: global; Owner: -
 --
 
 COMMENT ON COLUMN global."103_gov_delegations".delegation_scope IS 'Bounded authority category being transferred. Constrained to the six authorization categories defined in Doc 21 §5.1. Scope remains explicitly bounded — delegation does not grant unrestricted authority.';
 
 
 --
--- Name: COLUMN "103_gov_delegations".entity_id; Type: COMMENT; Schema: global; Owner: postgres
+-- Name: COLUMN "103_gov_delegations".entity_id; Type: COMMENT; Schema: global; Owner: -
 --
 
 COMMENT ON COLUMN global."103_gov_delegations".entity_id IS 'Organizational entity this delegation is scoped to. NULL denotes an organisation-wide delegation not bounded to a single entity.';
 
 
 --
--- Name: COLUMN "103_gov_delegations".valid_from; Type: COMMENT; Schema: global; Owner: postgres
+-- Name: COLUMN "103_gov_delegations".valid_from; Type: COMMENT; Schema: global; Owner: -
 --
 
 COMMENT ON COLUMN global."103_gov_delegations".valid_from IS 'Timestamp from which the delegation becomes effective.';
 
 
 --
--- Name: COLUMN "103_gov_delegations".valid_to; Type: COMMENT; Schema: global; Owner: postgres
+-- Name: COLUMN "103_gov_delegations".valid_to; Type: COMMENT; Schema: global; Owner: -
 --
 
 COMMENT ON COLUMN global."103_gov_delegations".valid_to IS 'Timestamp at which the delegation expires. Defaults to effectively unbounded (3001-12-31). Expiry does not destroy historical reconstructability.';
 
 
 --
--- Name: COLUMN "103_gov_delegations".revoked_at; Type: COMMENT; Schema: global; Owner: postgres
+-- Name: COLUMN "103_gov_delegations".revoked_at; Type: COMMENT; Schema: global; Owner: -
 --
 
 COMMENT ON COLUMN global."103_gov_delegations".revoked_at IS 'Timestamp of explicit revocation. NULL while delegation is active. Revocation is recorded additively — the row is never deleted.';
 
 
 --
--- Name: COLUMN "103_gov_delegations".revoked_by; Type: COMMENT; Schema: global; Owner: postgres
+-- Name: COLUMN "103_gov_delegations".revoked_by; Type: COMMENT; Schema: global; Owner: -
 --
 
 COMMENT ON COLUMN global."103_gov_delegations".revoked_by IS 'Identity that performed the revocation. Must be populated together with revoked_at.';
 
 
 --
--- Name: COLUMN "103_gov_delegations".delegation_description; Type: COMMENT; Schema: global; Owner: postgres
+-- Name: COLUMN "103_gov_delegations".delegation_description; Type: COMMENT; Schema: global; Owner: -
 --
 
 COMMENT ON COLUMN global."103_gov_delegations".delegation_description IS 'Human-readable statement of scope boundaries, conditions, and governance context of this delegation.';
 
 
 --
--- Name: 104_gov_commits; Type: TABLE; Schema: global; Owner: postgres
+-- Name: 104_gov_commits; Type: TABLE; Schema: global; Owner: -
 --
 
 CREATE TABLE global."104_gov_commits" (
@@ -1040,10 +1067,8 @@ CREATE TABLE global."104_gov_commits" (
 );
 
 
-ALTER TABLE global."104_gov_commits" OWNER TO postgres;
-
 --
--- Name: 105_gov_shareholdings; Type: TABLE; Schema: global; Owner: postgres
+-- Name: 105_gov_shareholdings; Type: TABLE; Schema: global; Owner: -
 --
 
 CREATE TABLE global."105_gov_shareholdings" (
@@ -1060,17 +1085,15 @@ CREATE TABLE global."105_gov_shareholdings" (
 );
 
 
-ALTER TABLE global."105_gov_shareholdings" OWNER TO postgres;
-
 --
--- Name: TABLE "105_gov_shareholdings"; Type: COMMENT; Schema: global; Owner: postgres
+-- Name: TABLE "105_gov_shareholdings"; Type: COMMENT; Schema: global; Owner: -
 --
 
 COMMENT ON TABLE global."105_gov_shareholdings" IS 'Shareholding registry. One row per owner per entity per validity period. Changing ownership produces a new row with updated valid_from — prior row closed with valid_to. Sum of share_pct for a given entity_id at any point in time should equal 100.';
 
 
 --
--- Name: 105_gov_shareholdings_shareholding_id_seq; Type: SEQUENCE; Schema: global; Owner: postgres
+-- Name: 105_gov_shareholdings_shareholding_id_seq; Type: SEQUENCE; Schema: global; Owner: -
 --
 
 ALTER TABLE global."105_gov_shareholdings" ALTER COLUMN shareholding_id ADD GENERATED ALWAYS AS IDENTITY (
@@ -1084,7 +1107,7 @@ ALTER TABLE global."105_gov_shareholdings" ALTER COLUMN shareholding_id ADD GENE
 
 
 --
--- Name: 201_fin_coa; Type: TABLE; Schema: global; Owner: postgres
+-- Name: 201_fin_coa; Type: TABLE; Schema: global; Owner: -
 --
 
 CREATE TABLE global."201_fin_coa" (
@@ -1103,52 +1126,50 @@ CREATE TABLE global."201_fin_coa" (
 );
 
 
-ALTER TABLE global."201_fin_coa" OWNER TO postgres;
-
 --
--- Name: TABLE "201_fin_coa"; Type: COMMENT; Schema: global; Owner: postgres
+-- Name: TABLE "201_fin_coa"; Type: COMMENT; Schema: global; Owner: -
 --
 
 COMMENT ON TABLE global."201_fin_coa" IS 'Canonical accounting topology. Defines the account hierarchy via parent_account_code self-FK. Account names and multilingual equivalents are held in gd_017_naming_conventions (object_type = ''coa_account'', object_ref = account_code). Rulesets reference accounts via gd_005_ruleset_lines.account_code — the interpretive direction is Ruleset → CoA, not CoA → Ruleset.';
 
 
 --
--- Name: COLUMN "201_fin_coa".account_code; Type: COMMENT; Schema: global; Owner: postgres
+-- Name: COLUMN "201_fin_coa".account_code; Type: COMMENT; Schema: global; Owner: -
 --
 
 COMMENT ON COLUMN global."201_fin_coa".account_code IS 'Stable canonical accounting topology identifier.';
 
 
 --
--- Name: COLUMN "201_fin_coa".valid_from; Type: COMMENT; Schema: global; Owner: postgres
+-- Name: COLUMN "201_fin_coa".valid_from; Type: COMMENT; Schema: global; Owner: -
 --
 
 COMMENT ON COLUMN global."201_fin_coa".valid_from IS 'Beginning of accounting topology applicability interval.';
 
 
 --
--- Name: COLUMN "201_fin_coa".valid_to; Type: COMMENT; Schema: global; Owner: postgres
+-- Name: COLUMN "201_fin_coa".valid_to; Type: COMMENT; Schema: global; Owner: -
 --
 
 COMMENT ON COLUMN global."201_fin_coa".valid_to IS 'End of accounting topology applicability interval.';
 
 
 --
--- Name: COLUMN "201_fin_coa".account_type; Type: COMMENT; Schema: global; Owner: postgres
+-- Name: COLUMN "201_fin_coa".account_type; Type: COMMENT; Schema: global; Owner: -
 --
 
 COMMENT ON COLUMN global."201_fin_coa".account_type IS 'Classification of this account within the financial reporting structure. References gd_028_coa_account_types. Nullable for structural/grouping nodes that exist only as hierarchy containers.';
 
 
 --
--- Name: COLUMN "201_fin_coa".account_name; Type: COMMENT; Schema: global; Owner: postgres
+-- Name: COLUMN "201_fin_coa".account_name; Type: COMMENT; Schema: global; Owner: -
 --
 
 COMMENT ON COLUMN global."201_fin_coa".account_name IS 'Human-readable account label for operational convenience. Canonical and multilingual names are held in gd_017_naming_conventions (object_type = ''coa_account'', object_ref = account_code). This field is a working label, not the authoritative name source.';
 
 
 --
--- Name: 201_fin_coa_coa_id_seq; Type: SEQUENCE; Schema: global; Owner: postgres
+-- Name: 201_fin_coa_coa_id_seq; Type: SEQUENCE; Schema: global; Owner: -
 --
 
 ALTER TABLE global."201_fin_coa" ALTER COLUMN coa_id ADD GENERATED ALWAYS AS IDENTITY (
@@ -1162,7 +1183,7 @@ ALTER TABLE global."201_fin_coa" ALTER COLUMN coa_id ADD GENERATED ALWAYS AS IDE
 
 
 --
--- Name: 202_fin_rulesets; Type: TABLE; Schema: global; Owner: postgres
+-- Name: 202_fin_rulesets; Type: TABLE; Schema: global; Owner: -
 --
 
 CREATE TABLE global."202_fin_rulesets" (
@@ -1177,66 +1198,64 @@ CREATE TABLE global."202_fin_rulesets" (
 );
 
 
-ALTER TABLE global."202_fin_rulesets" OWNER TO postgres;
-
 --
--- Name: TABLE "202_fin_rulesets"; Type: COMMENT; Schema: global; Owner: postgres
+-- Name: TABLE "202_fin_rulesets"; Type: COMMENT; Schema: global; Owner: -
 --
 
 COMMENT ON TABLE global."202_fin_rulesets" IS 'Canonical registry of governance-approved Rulesets participating in deterministic reconstruction and replay.';
 
 
 --
--- Name: COLUMN "202_fin_rulesets".ruleset_id; Type: COMMENT; Schema: global; Owner: postgres
+-- Name: COLUMN "202_fin_rulesets".ruleset_id; Type: COMMENT; Schema: global; Owner: -
 --
 
 COMMENT ON COLUMN global."202_fin_rulesets".ruleset_id IS 'Stable canonical Ruleset identity.';
 
 
 --
--- Name: COLUMN "202_fin_rulesets".ruleset_name; Type: COMMENT; Schema: global; Owner: postgres
+-- Name: COLUMN "202_fin_rulesets".ruleset_name; Type: COMMENT; Schema: global; Owner: -
 --
 
 COMMENT ON COLUMN global."202_fin_rulesets".ruleset_name IS 'Human-readable Ruleset name.';
 
 
 --
--- Name: COLUMN "202_fin_rulesets".ruleset_type; Type: COMMENT; Schema: global; Owner: postgres
+-- Name: COLUMN "202_fin_rulesets".ruleset_type; Type: COMMENT; Schema: global; Owner: -
 --
 
 COMMENT ON COLUMN global."202_fin_rulesets".ruleset_type IS 'Canonical Ruleset classification.';
 
 
 --
--- Name: COLUMN "202_fin_rulesets".ruleset_description; Type: COMMENT; Schema: global; Owner: postgres
+-- Name: COLUMN "202_fin_rulesets".ruleset_description; Type: COMMENT; Schema: global; Owner: -
 --
 
 COMMENT ON COLUMN global."202_fin_rulesets".ruleset_description IS 'Human-readable Ruleset explanation and applicability notes.';
 
 
 --
--- Name: COLUMN "202_fin_rulesets".valid_from; Type: COMMENT; Schema: global; Owner: postgres
+-- Name: COLUMN "202_fin_rulesets".valid_from; Type: COMMENT; Schema: global; Owner: -
 --
 
 COMMENT ON COLUMN global."202_fin_rulesets".valid_from IS 'Beginning of Ruleset applicability interval.';
 
 
 --
--- Name: COLUMN "202_fin_rulesets".valid_to; Type: COMMENT; Schema: global; Owner: postgres
+-- Name: COLUMN "202_fin_rulesets".valid_to; Type: COMMENT; Schema: global; Owner: -
 --
 
 COMMENT ON COLUMN global."202_fin_rulesets".valid_to IS 'End of Ruleset applicability interval.';
 
 
 --
--- Name: COLUMN "202_fin_rulesets".governance_scope_id; Type: COMMENT; Schema: global; Owner: postgres
+-- Name: COLUMN "202_fin_rulesets".governance_scope_id; Type: COMMENT; Schema: global; Owner: -
 --
 
 COMMENT ON COLUMN global."202_fin_rulesets".governance_scope_id IS 'Governance applicability scope participating in Ruleset authorization and replay semantics.';
 
 
 --
--- Name: 203_fin_ruleset_lines; Type: TABLE; Schema: global; Owner: postgres
+-- Name: 203_fin_ruleset_lines; Type: TABLE; Schema: global; Owner: -
 --
 
 CREATE TABLE global."203_fin_ruleset_lines" (
@@ -1254,29 +1273,27 @@ CREATE TABLE global."203_fin_ruleset_lines" (
     account_code character varying(128),
     coa_set_code character varying(64),
     event_type character varying(64),
-    CONSTRAINT gd_009_ruleset_lines_transformation_direction_chk CHECK (((trf_direction)::text = ANY ((ARRAY['increase'::character varying, 'decrease'::character varying, 'recognize'::character varying, 'derecognize'::character varying, 'transfer_in'::character varying, 'transfer_out'::character varying, 'debit'::character varying, 'credit'::character varying])::text[]))),
+    CONSTRAINT gd_009_ruleset_lines_transformation_direction_chk CHECK (((trf_direction)::text = ANY (ARRAY[('increase'::character varying)::text, ('decrease'::character varying)::text, ('recognize'::character varying)::text, ('derecognize'::character varying)::text, ('transfer_in'::character varying)::text, ('transfer_out'::character varying)::text, ('debit'::character varying)::text, ('credit'::character varying)::text]))),
     CONSTRAINT gd_009_ruleset_lines_valid_range_chk CHECK ((valid_to >= valid_from))
 );
 
 
-ALTER TABLE global."203_fin_ruleset_lines" OWNER TO postgres;
-
 --
--- Name: COLUMN "203_fin_ruleset_lines".entity_1_id; Type: COMMENT; Schema: global; Owner: postgres
+-- Name: COLUMN "203_fin_ruleset_lines".entity_1_id; Type: COMMENT; Schema: global; Owner: -
 --
 
 COMMENT ON COLUMN global."203_fin_ruleset_lines".entity_1_id IS 'Primary organizational entity this Ruleset line applies to. Nullable — not all Ruleset lines are entity-scoped. References gd_004_entities.entity_id.';
 
 
 --
--- Name: COLUMN "203_fin_ruleset_lines".entity_2_id; Type: COMMENT; Schema: global; Owner: postgres
+-- Name: COLUMN "203_fin_ruleset_lines".entity_2_id; Type: COMMENT; Schema: global; Owner: -
 --
 
 COMMENT ON COLUMN global."203_fin_ruleset_lines".entity_2_id IS 'Secondary organizational entity this Ruleset line applies to. Used for inter-entity rules such as intercompany transfers. Nullable. References gd_004_entities.entity_id.';
 
 
 --
--- Name: 206_fin_allocation_rules; Type: TABLE; Schema: global; Owner: postgres
+-- Name: 206_fin_allocation_rules; Type: TABLE; Schema: global; Owner: -
 --
 
 CREATE TABLE global."206_fin_allocation_rules" (
@@ -1295,10 +1312,8 @@ CREATE TABLE global."206_fin_allocation_rules" (
 );
 
 
-ALTER TABLE global."206_fin_allocation_rules" OWNER TO postgres;
-
 --
--- Name: 206_fin_allocation_rules_allocation_id_seq; Type: SEQUENCE; Schema: global; Owner: postgres
+-- Name: 206_fin_allocation_rules_allocation_id_seq; Type: SEQUENCE; Schema: global; Owner: -
 --
 
 ALTER TABLE global."206_fin_allocation_rules" ALTER COLUMN allocation_id ADD GENERATED ALWAYS AS IDENTITY (
@@ -1312,7 +1327,7 @@ ALTER TABLE global."206_fin_allocation_rules" ALTER COLUMN allocation_id ADD GEN
 
 
 --
--- Name: 301_evt_events; Type: TABLE; Schema: global; Owner: postgres
+-- Name: 301_evt_events; Type: TABLE; Schema: global; Owner: -
 --
 
 CREATE TABLE global."301_evt_events" (
@@ -1332,31 +1347,39 @@ CREATE TABLE global."301_evt_events" (
     amount numeric,
     currency_code character(3),
     scenario_id bigint,
+    source_sha256 text,
     CONSTRAINT gd_001_events_assertion_time_chk CHECK ((assertion_time >= '1901-01-01 02:02:04+02:02:04'::timestamp with time zone)),
     CONSTRAINT gd_001_events_corrective_consistency_chk CHECK (((corrective_of_event_id IS NULL) OR ((corrective_of_event_id IS NOT NULL) AND ((event_type)::text = 'corrective'::text)))),
+    CONSTRAINT gd_001_events_document_hash_required_chk CHECK ((((source_type)::text <> 'DOCUMENT'::text) OR (source_sha256 IS NOT NULL))),
     CONSTRAINT gd_001_events_event_status_type_chk CHECK (global.fn_is_valid_event_status(event_status)),
+    CONSTRAINT gd_001_events_source_sha256_fmt_chk CHECK (((source_sha256 IS NULL) OR (source_sha256 ~ '^[0-9a-f]{64}$'::text))),
     CONSTRAINT gd_001_events_valid_time_chk CHECK ((valid_time >= '1901-01-01 02:02:04+02:02:04'::timestamp with time zone))
 );
 
 
-ALTER TABLE global."301_evt_events" OWNER TO postgres;
-
 --
--- Name: COLUMN "301_evt_events".corrective_of_event_id; Type: COMMENT; Schema: global; Owner: postgres
+-- Name: COLUMN "301_evt_events".corrective_of_event_id; Type: COMMENT; Schema: global; Owner: -
 --
 
 COMMENT ON COLUMN global."301_evt_events".corrective_of_event_id IS 'References the Event this Event additively corrects. NULL on original Events. Populated only on corrective Events. Original Events are never modified — correction linkage is carried exclusively by the corrective Event. May form a chain: each corrective Event points to its immediate predecessor in the correction history.';
 
 
 --
--- Name: COLUMN "301_evt_events".replay_sequence; Type: COMMENT; Schema: global; Owner: postgres
+-- Name: COLUMN "301_evt_events".replay_sequence; Type: COMMENT; Schema: global; Owner: -
 --
 
 COMMENT ON COLUMN global."301_evt_events".replay_sequence IS 'Globally monotonic database-assigned sequence providing deterministic replay sub-ordering within and across commits. Assigned exclusively by the database — never by the application layer. Canonical replay ordering: ORDER BY commit_id, replay_sequence. Immutable after assignment.';
 
 
 --
--- Name: 302_evt_primitive_transitions; Type: TABLE; Schema: global; Owner: postgres
+-- Name: COLUMN "301_evt_events".source_sha256; Type: COMMENT; Schema: global; Owner: -
+--
+
+COMMENT ON COLUMN global."301_evt_events".source_sha256 IS 'SHA-256 (lowercase hex) of the source document named in source_ref. Mandatory when source_type = DOCUMENT.';
+
+
+--
+-- Name: 302_evt_primitive_transitions; Type: TABLE; Schema: global; Owner: -
 --
 
 CREATE TABLE global."302_evt_primitive_transitions" (
@@ -1374,92 +1397,90 @@ CREATE TABLE global."302_evt_primitive_transitions" (
     scenario_id bigint,
     CONSTRAINT gd_002_primitive_transitions_amount_chk CHECK ((amount >= (0)::numeric)),
     CONSTRAINT gd_002_primitive_transitions_assertion_time_chk CHECK ((assertion_time >= '1901-01-01 02:02:04+02:02:04'::timestamp with time zone)),
-    CONSTRAINT gd_002_primitive_transitions_direction_chk CHECK (((transformation_direction)::text = ANY ((ARRAY['increase'::character varying, 'decrease'::character varying])::text[]))),
+    CONSTRAINT gd_002_primitive_transitions_direction_chk CHECK (((transformation_direction)::text = ANY (ARRAY[('increase'::character varying)::text, ('decrease'::character varying)::text]))),
     CONSTRAINT gd_002_primitive_transitions_valid_time_chk CHECK ((valid_time >= '1901-01-01 02:02:04+02:02:04'::timestamp with time zone))
 );
 
 
-ALTER TABLE global."302_evt_primitive_transitions" OWNER TO postgres;
-
 --
--- Name: TABLE "302_evt_primitive_transitions"; Type: COMMENT; Schema: global; Owner: postgres
+-- Name: TABLE "302_evt_primitive_transitions"; Type: COMMENT; Schema: global; Owner: -
 --
 
 COMMENT ON TABLE global."302_evt_primitive_transitions" IS 'Canonical atomic state mutations participating in deterministic replay and organizational reconstruction.';
 
 
 --
--- Name: COLUMN "302_evt_primitive_transitions".primitive_transition_id; Type: COMMENT; Schema: global; Owner: postgres
+-- Name: COLUMN "302_evt_primitive_transitions".primitive_transition_id; Type: COMMENT; Schema: global; Owner: -
 --
 
 COMMENT ON COLUMN global."302_evt_primitive_transitions".primitive_transition_id IS 'Stable internal identity of primitive transition.';
 
 
 --
--- Name: COLUMN "302_evt_primitive_transitions".event_id; Type: COMMENT; Schema: global; Owner: postgres
+-- Name: COLUMN "302_evt_primitive_transitions".event_id; Type: COMMENT; Schema: global; Owner: -
 --
 
 COMMENT ON COLUMN global."302_evt_primitive_transitions".event_id IS 'References originating Event producing primitive state mutation.';
 
 
 --
--- Name: COLUMN "302_evt_primitive_transitions".entity_id; Type: COMMENT; Schema: global; Owner: postgres
+-- Name: COLUMN "302_evt_primitive_transitions".entity_id; Type: COMMENT; Schema: global; Owner: -
 --
 
 COMMENT ON COLUMN global."302_evt_primitive_transitions".entity_id IS 'Organizational entity whose state is affected by primitive transition.';
 
 
 --
--- Name: COLUMN "302_evt_primitive_transitions".transformation_direction; Type: COMMENT; Schema: global; Owner: postgres
+-- Name: COLUMN "302_evt_primitive_transitions".transformation_direction; Type: COMMENT; Schema: global; Owner: -
 --
 
 COMMENT ON COLUMN global."302_evt_primitive_transitions".transformation_direction IS 'Canonical polarity of primitive organizational state mutation.';
 
 
 --
--- Name: COLUMN "302_evt_primitive_transitions".amount; Type: COMMENT; Schema: global; Owner: postgres
+-- Name: COLUMN "302_evt_primitive_transitions".amount; Type: COMMENT; Schema: global; Owner: -
 --
 
 COMMENT ON COLUMN global."302_evt_primitive_transitions".amount IS 'Quantitative magnitude of primitive state mutation.';
 
 
 --
--- Name: COLUMN "302_evt_primitive_transitions".currency_code; Type: COMMENT; Schema: global; Owner: postgres
+-- Name: COLUMN "302_evt_primitive_transitions".currency_code; Type: COMMENT; Schema: global; Owner: -
 --
 
 COMMENT ON COLUMN global."302_evt_primitive_transitions".currency_code IS 'Currency applicable to quantitative mutation where relevant.';
 
 
 --
--- Name: COLUMN "302_evt_primitive_transitions".valid_time; Type: COMMENT; Schema: global; Owner: postgres
+-- Name: COLUMN "302_evt_primitive_transitions".valid_time; Type: COMMENT; Schema: global; Owner: -
 --
 
 COMMENT ON COLUMN global."302_evt_primitive_transitions".valid_time IS 'Business-effective timestamp of primitive transition applicability.';
 
 
 --
--- Name: COLUMN "302_evt_primitive_transitions".assertion_time; Type: COMMENT; Schema: global; Owner: postgres
+-- Name: COLUMN "302_evt_primitive_transitions".assertion_time; Type: COMMENT; Schema: global; Owner: -
 --
 
 COMMENT ON COLUMN global."302_evt_primitive_transitions".assertion_time IS 'Timestamp at which primitive transition became known to the system.';
 
 
 --
--- Name: COLUMN "302_evt_primitive_transitions".transition_description; Type: COMMENT; Schema: global; Owner: postgres
+-- Name: COLUMN "302_evt_primitive_transitions".transition_description; Type: COMMENT; Schema: global; Owner: -
 --
 
 COMMENT ON COLUMN global."302_evt_primitive_transitions".transition_description IS 'Human-readable explanation of primitive transition semantics.';
 
 
 --
--- Name: COLUMN "302_evt_primitive_transitions".primitive_transition_type; Type: COMMENT; Schema: global; Owner: postgres
+-- Name: COLUMN "302_evt_primitive_transitions".primitive_transition_type; Type: COMMENT; Schema: global; Owner: -
 --
 
 COMMENT ON COLUMN global."302_evt_primitive_transitions".primitive_transition_type IS 'Canonical type of this Primitive Transition. Determines replay stream participation. References gd_019_pt_types.pt_type_code.';
 
 
 --
--- Name: 401_ref_exchange_rates; Type: TABLE; Schema: global; Owner: postgres
+-- Name: 401_ref_exchange_rates; Type: TABLE; Schema: global; Owner: -
 --
 
 CREATE TABLE global."401_ref_exchange_rates" (
@@ -1472,59 +1493,57 @@ CREATE TABLE global."401_ref_exchange_rates" (
 );
 
 
-ALTER TABLE global."401_ref_exchange_rates" OWNER TO postgres;
-
 --
--- Name: TABLE "401_ref_exchange_rates"; Type: COMMENT; Schema: global; Owner: postgres
+-- Name: TABLE "401_ref_exchange_rates"; Type: COMMENT; Schema: global; Owner: -
 --
 
 COMMENT ON TABLE global."401_ref_exchange_rates" IS 'Canonical exchange rate registry participating in deterministic replay and financial reconstruction.';
 
 
 --
--- Name: COLUMN "401_ref_exchange_rates".rate_id; Type: COMMENT; Schema: global; Owner: postgres
+-- Name: COLUMN "401_ref_exchange_rates".rate_id; Type: COMMENT; Schema: global; Owner: -
 --
 
 COMMENT ON COLUMN global."401_ref_exchange_rates".rate_id IS 'Stable internal identity of exchange rate record.';
 
 
 --
--- Name: COLUMN "401_ref_exchange_rates".rate_timestamp; Type: COMMENT; Schema: global; Owner: postgres
+-- Name: COLUMN "401_ref_exchange_rates".rate_timestamp; Type: COMMENT; Schema: global; Owner: -
 --
 
 COMMENT ON COLUMN global."401_ref_exchange_rates".rate_timestamp IS 'Timestamp at which exchange rate becomes applicable for replay and interpretation.';
 
 
 --
--- Name: COLUMN "401_ref_exchange_rates".base_currency; Type: COMMENT; Schema: global; Owner: postgres
+-- Name: COLUMN "401_ref_exchange_rates".base_currency; Type: COMMENT; Schema: global; Owner: -
 --
 
 COMMENT ON COLUMN global."401_ref_exchange_rates".base_currency IS 'Source currency participating in exchange rate transformation.';
 
 
 --
--- Name: COLUMN "401_ref_exchange_rates".quote_currency; Type: COMMENT; Schema: global; Owner: postgres
+-- Name: COLUMN "401_ref_exchange_rates".quote_currency; Type: COMMENT; Schema: global; Owner: -
 --
 
 COMMENT ON COLUMN global."401_ref_exchange_rates".quote_currency IS 'Target currency participating in exchange rate transformation.';
 
 
 --
--- Name: COLUMN "401_ref_exchange_rates".exchange_rate; Type: COMMENT; Schema: global; Owner: postgres
+-- Name: COLUMN "401_ref_exchange_rates".exchange_rate; Type: COMMENT; Schema: global; Owner: -
 --
 
 COMMENT ON COLUMN global."401_ref_exchange_rates".exchange_rate IS 'Deterministic conversion ratio between base and quote currency.';
 
 
 --
--- Name: COLUMN "401_ref_exchange_rates".rate_code; Type: COMMENT; Schema: global; Owner: postgres
+-- Name: COLUMN "401_ref_exchange_rates".rate_code; Type: COMMENT; Schema: global; Owner: -
 --
 
 COMMENT ON COLUMN global."401_ref_exchange_rates".rate_code IS 'Canonical exchange rate source or methodology identifier.';
 
 
 --
--- Name: 402_ref_inflation_rates; Type: TABLE; Schema: global; Owner: postgres
+-- Name: 402_ref_inflation_rates; Type: TABLE; Schema: global; Owner: -
 --
 
 CREATE TABLE global."402_ref_inflation_rates" (
@@ -1538,17 +1557,15 @@ CREATE TABLE global."402_ref_inflation_rates" (
 );
 
 
-ALTER TABLE global."402_ref_inflation_rates" OWNER TO postgres;
-
 --
--- Name: COLUMN "402_ref_inflation_rates".rate_reference; Type: COMMENT; Schema: global; Owner: postgres
+-- Name: COLUMN "402_ref_inflation_rates".rate_reference; Type: COMMENT; Schema: global; Owner: -
 --
 
 COMMENT ON COLUMN global."402_ref_inflation_rates".rate_reference IS 'Canonical identifier of the data source used to establish this rate. References gd_018_rate_codes. Nullable pending governance consensus on acceptable source registry for historical rows.';
 
 
 --
--- Name: 403_ref_currencies; Type: TABLE; Schema: global; Owner: postgres
+-- Name: 403_ref_currencies; Type: TABLE; Schema: global; Owner: -
 --
 
 CREATE TABLE global."403_ref_currencies" (
@@ -1564,73 +1581,71 @@ CREATE TABLE global."403_ref_currencies" (
 );
 
 
-ALTER TABLE global."403_ref_currencies" OWNER TO postgres;
-
 --
--- Name: TABLE "403_ref_currencies"; Type: COMMENT; Schema: global; Owner: postgres
+-- Name: TABLE "403_ref_currencies"; Type: COMMENT; Schema: global; Owner: -
 --
 
 COMMENT ON TABLE global."403_ref_currencies" IS 'Canonical registry of currencies participating in deterministic replay, valuation and financial reconstruction.';
 
 
 --
--- Name: COLUMN "403_ref_currencies".currency_id; Type: COMMENT; Schema: global; Owner: postgres
+-- Name: COLUMN "403_ref_currencies".currency_id; Type: COMMENT; Schema: global; Owner: -
 --
 
 COMMENT ON COLUMN global."403_ref_currencies".currency_id IS 'Stable internal identity of currency record.';
 
 
 --
--- Name: COLUMN "403_ref_currencies".currency_name; Type: COMMENT; Schema: global; Owner: postgres
+-- Name: COLUMN "403_ref_currencies".currency_name; Type: COMMENT; Schema: global; Owner: -
 --
 
 COMMENT ON COLUMN global."403_ref_currencies".currency_name IS 'Human-readable canonical currency name.';
 
 
 --
--- Name: COLUMN "403_ref_currencies".iso_alpha_2; Type: COMMENT; Schema: global; Owner: postgres
+-- Name: COLUMN "403_ref_currencies".iso_alpha_2; Type: COMMENT; Schema: global; Owner: -
 --
 
 COMMENT ON COLUMN global."403_ref_currencies".iso_alpha_2 IS 'Two-letter canonical currency abbreviation where applicable.';
 
 
 --
--- Name: COLUMN "403_ref_currencies".iso_alpha_3; Type: COMMENT; Schema: global; Owner: postgres
+-- Name: COLUMN "403_ref_currencies".iso_alpha_3; Type: COMMENT; Schema: global; Owner: -
 --
 
 COMMENT ON COLUMN global."403_ref_currencies".iso_alpha_3 IS 'Three-letter ISO currency code used in replay and reporting semantics.';
 
 
 --
--- Name: COLUMN "403_ref_currencies".currency_symbol; Type: COMMENT; Schema: global; Owner: postgres
+-- Name: COLUMN "403_ref_currencies".currency_symbol; Type: COMMENT; Schema: global; Owner: -
 --
 
 COMMENT ON COLUMN global."403_ref_currencies".currency_symbol IS 'Human-readable symbol representing currency in disclosure and reporting contexts.';
 
 
 --
--- Name: COLUMN "403_ref_currencies".issuing_jurisdiction; Type: COMMENT; Schema: global; Owner: postgres
+-- Name: COLUMN "403_ref_currencies".issuing_jurisdiction; Type: COMMENT; Schema: global; Owner: -
 --
 
 COMMENT ON COLUMN global."403_ref_currencies".issuing_jurisdiction IS 'Jurisdiction or authority associated with currency issuance.';
 
 
 --
--- Name: COLUMN "403_ref_currencies".valid_from; Type: COMMENT; Schema: global; Owner: postgres
+-- Name: COLUMN "403_ref_currencies".valid_from; Type: COMMENT; Schema: global; Owner: -
 --
 
 COMMENT ON COLUMN global."403_ref_currencies".valid_from IS 'Beginning of currency applicability interval.';
 
 
 --
--- Name: COLUMN "403_ref_currencies".valid_to; Type: COMMENT; Schema: global; Owner: postgres
+-- Name: COLUMN "403_ref_currencies".valid_to; Type: COMMENT; Schema: global; Owner: -
 --
 
 COMMENT ON COLUMN global."403_ref_currencies".valid_to IS 'End of currency applicability interval.';
 
 
 --
--- Name: 404_ref_rate_sources; Type: TABLE; Schema: global; Owner: postgres
+-- Name: 404_ref_rate_sources; Type: TABLE; Schema: global; Owner: -
 --
 
 CREATE TABLE global."404_ref_rate_sources" (
@@ -1642,10 +1657,8 @@ CREATE TABLE global."404_ref_rate_sources" (
 );
 
 
-ALTER TABLE global."404_ref_rate_sources" OWNER TO postgres;
-
 --
--- Name: 405_ref_names; Type: TABLE; Schema: global; Owner: postgres
+-- Name: 405_ref_names; Type: TABLE; Schema: global; Owner: -
 --
 
 CREATE TABLE global."405_ref_names" (
@@ -1659,66 +1672,64 @@ CREATE TABLE global."405_ref_names" (
 );
 
 
-ALTER TABLE global."405_ref_names" OWNER TO postgres;
-
 --
--- Name: TABLE "405_ref_names"; Type: COMMENT; Schema: global; Owner: postgres
+-- Name: TABLE "405_ref_names"; Type: COMMENT; Schema: global; Owner: -
 --
 
 COMMENT ON TABLE global."405_ref_names" IS 'Canonical multilingual naming registry used for disclosure, reporting, localization and governance-readable reconstruction.';
 
 
 --
--- Name: COLUMN "405_ref_names".naming_id; Type: COMMENT; Schema: global; Owner: postgres
+-- Name: COLUMN "405_ref_names".naming_id; Type: COMMENT; Schema: global; Owner: -
 --
 
 COMMENT ON COLUMN global."405_ref_names".naming_id IS 'Stable internal identity of naming convention record.';
 
 
 --
--- Name: COLUMN "405_ref_names".object_type; Type: COMMENT; Schema: global; Owner: postgres
+-- Name: COLUMN "405_ref_names".object_type; Type: COMMENT; Schema: global; Owner: -
 --
 
 COMMENT ON COLUMN global."405_ref_names".object_type IS 'Canonical classification of organizational object receiving translated naming semantics.';
 
 
 --
--- Name: COLUMN "405_ref_names".object_ref; Type: COMMENT; Schema: global; Owner: postgres
+-- Name: COLUMN "405_ref_names".object_ref; Type: COMMENT; Schema: global; Owner: -
 --
 
 COMMENT ON COLUMN global."405_ref_names".object_ref IS 'Primary key value of the referenced object, stored as text. Holds stringified integer PKs (e.g. ''42'') for bigint-keyed tables and varchar PKs as-is (e.g. ''ACC-001-CASH'') for text-keyed tables such as gd_016_coa. Interpreted in conjunction with object_type. No FK enforcement — polymorphic references cannot be constrained at the database level.';
 
 
 --
--- Name: COLUMN "405_ref_names".canonical_name; Type: COMMENT; Schema: global; Owner: postgres
+-- Name: COLUMN "405_ref_names".canonical_name; Type: COMMENT; Schema: global; Owner: -
 --
 
 COMMENT ON COLUMN global."405_ref_names".canonical_name IS 'Primary canonical organizational name of object.';
 
 
 --
--- Name: COLUMN "405_ref_names".translation_language; Type: COMMENT; Schema: global; Owner: postgres
+-- Name: COLUMN "405_ref_names".translation_language; Type: COMMENT; Schema: global; Owner: -
 --
 
 COMMENT ON COLUMN global."405_ref_names".translation_language IS 'Language code of translated naming representation.';
 
 
 --
--- Name: COLUMN "405_ref_names".translated_name; Type: COMMENT; Schema: global; Owner: postgres
+-- Name: COLUMN "405_ref_names".translated_name; Type: COMMENT; Schema: global; Owner: -
 --
 
 COMMENT ON COLUMN global."405_ref_names".translated_name IS 'Localized or translated organizational naming representation.';
 
 
 --
--- Name: COLUMN "405_ref_names".translation_context; Type: COMMENT; Schema: global; Owner: postgres
+-- Name: COLUMN "405_ref_names".translation_context; Type: COMMENT; Schema: global; Owner: -
 --
 
 COMMENT ON COLUMN global."405_ref_names".translation_context IS 'Optional disclosure, legal or reporting context governing translation applicability.';
 
 
 --
--- Name: 406_ref_pt_types; Type: TABLE; Schema: global; Owner: postgres
+-- Name: 406_ref_pt_types; Type: TABLE; Schema: global; Owner: -
 --
 
 CREATE TABLE global."406_ref_pt_types" (
@@ -1728,38 +1739,36 @@ CREATE TABLE global."406_ref_pt_types" (
 );
 
 
-ALTER TABLE global."406_ref_pt_types" OWNER TO postgres;
-
 --
--- Name: TABLE "406_ref_pt_types"; Type: COMMENT; Schema: global; Owner: postgres
+-- Name: TABLE "406_ref_pt_types"; Type: COMMENT; Schema: global; Owner: -
 --
 
 COMMENT ON TABLE global."406_ref_pt_types" IS 'Canonical registry of Primitive Transition types as defined in Doc 19. Determines which reconstruction stream a Primitive Transition participates in.';
 
 
 --
--- Name: COLUMN "406_ref_pt_types".pt_type_code; Type: COMMENT; Schema: global; Owner: postgres
+-- Name: COLUMN "406_ref_pt_types".pt_type_code; Type: COMMENT; Schema: global; Owner: -
 --
 
 COMMENT ON COLUMN global."406_ref_pt_types".pt_type_code IS 'Stable short identifier referenced by gd_002_primitive_transitions.primitive_transition_type.';
 
 
 --
--- Name: COLUMN "406_ref_pt_types".pt_type_name; Type: COMMENT; Schema: global; Owner: postgres
+-- Name: COLUMN "406_ref_pt_types".pt_type_name; Type: COMMENT; Schema: global; Owner: -
 --
 
 COMMENT ON COLUMN global."406_ref_pt_types".pt_type_name IS 'Full canonical name of the Primitive Transition type.';
 
 
 --
--- Name: COLUMN "406_ref_pt_types".description; Type: COMMENT; Schema: global; Owner: postgres
+-- Name: COLUMN "406_ref_pt_types".description; Type: COMMENT; Schema: global; Owner: -
 --
 
 COMMENT ON COLUMN global."406_ref_pt_types".description IS 'Scope of mutations belonging to this type and their replay participation semantics.';
 
 
 --
--- Name: 407_ref_statuses; Type: TABLE; Schema: global; Owner: postgres
+-- Name: 407_ref_statuses; Type: TABLE; Schema: global; Owner: -
 --
 
 CREATE TABLE global."407_ref_statuses" (
@@ -1773,10 +1782,8 @@ CREATE TABLE global."407_ref_statuses" (
 );
 
 
-ALTER TABLE global."407_ref_statuses" OWNER TO postgres;
-
 --
--- Name: 408_ref_event_types; Type: TABLE; Schema: global; Owner: postgres
+-- Name: 408_ref_event_types; Type: TABLE; Schema: global; Owner: -
 --
 
 CREATE TABLE global."408_ref_event_types" (
@@ -1786,38 +1793,36 @@ CREATE TABLE global."408_ref_event_types" (
 );
 
 
-ALTER TABLE global."408_ref_event_types" OWNER TO postgres;
-
 --
--- Name: TABLE "408_ref_event_types"; Type: COMMENT; Schema: global; Owner: postgres
+-- Name: TABLE "408_ref_event_types"; Type: COMMENT; Schema: global; Owner: -
 --
 
 COMMENT ON TABLE global."408_ref_event_types" IS 'Canonical registry of Event types as defined in Doc 19 §5. Referenced by gd_001_events.event_type. Extending the type set requires only an INSERT — no DDL on gd_001_events.';
 
 
 --
--- Name: COLUMN "408_ref_event_types".event_type_code; Type: COMMENT; Schema: global; Owner: postgres
+-- Name: COLUMN "408_ref_event_types".event_type_code; Type: COMMENT; Schema: global; Owner: -
 --
 
 COMMENT ON COLUMN global."408_ref_event_types".event_type_code IS 'Stable short identifier referenced by gd_001_events.event_type.';
 
 
 --
--- Name: COLUMN "408_ref_event_types".event_type_name; Type: COMMENT; Schema: global; Owner: postgres
+-- Name: COLUMN "408_ref_event_types".event_type_name; Type: COMMENT; Schema: global; Owner: -
 --
 
 COMMENT ON COLUMN global."408_ref_event_types".event_type_name IS 'Full canonical name of the Event type per Doc 19.';
 
 
 --
--- Name: COLUMN "408_ref_event_types".description; Type: COMMENT; Schema: global; Owner: postgres
+-- Name: COLUMN "408_ref_event_types".description; Type: COMMENT; Schema: global; Owner: -
 --
 
 COMMENT ON COLUMN global."408_ref_event_types".description IS 'Scope of Events belonging to this type and their replay participation semantics.';
 
 
 --
--- Name: 409_ref_coa_account_types; Type: TABLE; Schema: global; Owner: postgres
+-- Name: 409_ref_coa_account_types; Type: TABLE; Schema: global; Owner: -
 --
 
 CREATE TABLE global."409_ref_coa_account_types" (
@@ -1827,24 +1832,22 @@ CREATE TABLE global."409_ref_coa_account_types" (
 );
 
 
-ALTER TABLE global."409_ref_coa_account_types" OWNER TO postgres;
-
 --
--- Name: TABLE "409_ref_coa_account_types"; Type: COMMENT; Schema: global; Owner: postgres
+-- Name: TABLE "409_ref_coa_account_types"; Type: COMMENT; Schema: global; Owner: -
 --
 
 COMMENT ON TABLE global."409_ref_coa_account_types" IS 'Registry of CoA account type classifications. Determines which financial statement an account participates in and governs its role in reconstruction and budgeting.';
 
 
 --
--- Name: COLUMN "409_ref_coa_account_types".account_type_code; Type: COMMENT; Schema: global; Owner: postgres
+-- Name: COLUMN "409_ref_coa_account_types".account_type_code; Type: COMMENT; Schema: global; Owner: -
 --
 
 COMMENT ON COLUMN global."409_ref_coa_account_types".account_type_code IS 'Stable short identifier referenced by gd_016_coa.account_type.';
 
 
 --
--- Name: 410_cal_holidays; Type: TABLE; Schema: global; Owner: postgres
+-- Name: 410_cal_holidays; Type: TABLE; Schema: global; Owner: -
 --
 
 CREATE TABLE global."410_cal_holidays" (
@@ -1856,52 +1859,50 @@ CREATE TABLE global."410_cal_holidays" (
 );
 
 
-ALTER TABLE global."410_cal_holidays" OWNER TO postgres;
-
 --
--- Name: TABLE "410_cal_holidays"; Type: COMMENT; Schema: global; Owner: postgres
+-- Name: TABLE "410_cal_holidays"; Type: COMMENT; Schema: global; Owner: -
 --
 
 COMMENT ON TABLE global."410_cal_holidays" IS 'Canonical registry of jurisdictional and organizational holidays participating in deterministic replay, scheduling and governance timing semantics.';
 
 
 --
--- Name: COLUMN "410_cal_holidays".holiday_id; Type: COMMENT; Schema: global; Owner: postgres
+-- Name: COLUMN "410_cal_holidays".holiday_id; Type: COMMENT; Schema: global; Owner: -
 --
 
 COMMENT ON COLUMN global."410_cal_holidays".holiday_id IS 'Stable internal identity of holiday record.';
 
 
 --
--- Name: COLUMN "410_cal_holidays".country_code; Type: COMMENT; Schema: global; Owner: postgres
+-- Name: COLUMN "410_cal_holidays".country_code; Type: COMMENT; Schema: global; Owner: -
 --
 
 COMMENT ON COLUMN global."410_cal_holidays".country_code IS 'Jurisdictional country code associated with holiday applicability.';
 
 
 --
--- Name: COLUMN "410_cal_holidays".holiday_name; Type: COMMENT; Schema: global; Owner: postgres
+-- Name: COLUMN "410_cal_holidays".holiday_name; Type: COMMENT; Schema: global; Owner: -
 --
 
 COMMENT ON COLUMN global."410_cal_holidays".holiday_name IS 'Human-readable designation of holiday.';
 
 
 --
--- Name: COLUMN "410_cal_holidays".holiday_type; Type: COMMENT; Schema: global; Owner: postgres
+-- Name: COLUMN "410_cal_holidays".holiday_type; Type: COMMENT; Schema: global; Owner: -
 --
 
 COMMENT ON COLUMN global."410_cal_holidays".holiday_type IS 'Canonical classification of holiday applicability and governance semantics.';
 
 
 --
--- Name: COLUMN "410_cal_holidays".holiday_date; Type: COMMENT; Schema: global; Owner: postgres
+-- Name: COLUMN "410_cal_holidays".holiday_date; Type: COMMENT; Schema: global; Owner: -
 --
 
 COMMENT ON COLUMN global."410_cal_holidays".holiday_date IS 'Calendar date on which holiday becomes applicable.';
 
 
 --
--- Name: 410_ref_arrangement_types; Type: TABLE; Schema: global; Owner: postgres
+-- Name: 410_ref_arrangement_types; Type: TABLE; Schema: global; Owner: -
 --
 
 CREATE TABLE global."410_ref_arrangement_types" (
@@ -1914,38 +1915,36 @@ CREATE TABLE global."410_ref_arrangement_types" (
 );
 
 
-ALTER TABLE global."410_ref_arrangement_types" OWNER TO postgres;
-
 --
--- Name: TABLE "410_ref_arrangement_types"; Type: COMMENT; Schema: global; Owner: postgres
+-- Name: TABLE "410_ref_arrangement_types"; Type: COMMENT; Schema: global; Owner: -
 --
 
 COMMENT ON TABLE global."410_ref_arrangement_types" IS 'Registry of legal arrangement types governing human engagement. arrangement_category determines financial reconstruction semantics (payroll obligations, tax treatment, social contributions).';
 
 
 --
--- Name: COLUMN "410_ref_arrangement_types".arrangement_type_code; Type: COMMENT; Schema: global; Owner: postgres
+-- Name: COLUMN "410_ref_arrangement_types".arrangement_type_code; Type: COMMENT; Schema: global; Owner: -
 --
 
 COMMENT ON COLUMN global."410_ref_arrangement_types".arrangement_type_code IS 'Stable short identifier referenced by gd_026_teammembers.';
 
 
 --
--- Name: COLUMN "410_ref_arrangement_types".arrangement_category; Type: COMMENT; Schema: global; Owner: postgres
+-- Name: COLUMN "410_ref_arrangement_types".arrangement_category; Type: COMMENT; Schema: global; Owner: -
 --
 
 COMMENT ON COLUMN global."410_ref_arrangement_types".arrangement_category IS 'Broad category governing financial and governance reconstruction semantics.';
 
 
 --
--- Name: COLUMN "410_ref_arrangement_types".jurisdiction_code; Type: COMMENT; Schema: global; Owner: postgres
+-- Name: COLUMN "410_ref_arrangement_types".jurisdiction_code; Type: COMMENT; Schema: global; Owner: -
 --
 
 COMMENT ON COLUMN global."410_ref_arrangement_types".jurisdiction_code IS 'ISO 3166-1 alpha-2 country code of the governing legal jurisdiction. Null for jurisdiction-agnostic types (secondment, advisory).';
 
 
 --
--- Name: 411_ref_amortization_rates; Type: TABLE; Schema: global; Owner: postgres
+-- Name: 411_ref_amortization_rates; Type: TABLE; Schema: global; Owner: -
 --
 
 CREATE TABLE global."411_ref_amortization_rates" (
@@ -1962,23 +1961,21 @@ CREATE TABLE global."411_ref_amortization_rates" (
     notes text,
     valid_from date DEFAULT '1901-01-01'::date NOT NULL,
     valid_to date DEFAULT '3001-12-31'::date NOT NULL,
-    CONSTRAINT chk_method CHECK (((method)::text = ANY ((ARRAY['straight_line'::character varying, 'declining_balance'::character varying, 'units_of_production'::character varying])::text[]))),
-    CONSTRAINT chk_rate_basis CHECK (((rate_basis)::text = ANY ((ARRAY['tax'::character varying, 'ifrs'::character varying])::text[]))),
+    CONSTRAINT chk_method CHECK (((method)::text = ANY (ARRAY[('straight_line'::character varying)::text, ('declining_balance'::character varying)::text, ('units_of_production'::character varying)::text]))),
+    CONSTRAINT chk_rate_basis CHECK (((rate_basis)::text = ANY (ARRAY[('tax'::character varying)::text, ('ifrs'::character varying)::text]))),
     CONSTRAINT chk_rate_pos CHECK ((annual_rate_pct > (0)::numeric))
 );
 
 
-ALTER TABLE global."411_ref_amortization_rates" OWNER TO postgres;
-
 --
--- Name: TABLE "411_ref_amortization_rates"; Type: COMMENT; Schema: global; Owner: postgres
+-- Name: TABLE "411_ref_amortization_rates"; Type: COMMENT; Schema: global; Owner: -
 --
 
 COMMENT ON TABLE global."411_ref_amortization_rates" IS 'Statutory and IFRS depreciation/amortization rate reference. jurisdiction NULL = universal IFRS guidance. rate_basis: tax = statutory minimum for CIT purposes; ifrs = IFRS economic useful life guidance. annual_rate_pct = 100 / useful_life_years for straight-line.';
 
 
 --
--- Name: 411_ref_amortization_rates_rate_id_seq; Type: SEQUENCE; Schema: global; Owner: postgres
+-- Name: 411_ref_amortization_rates_rate_id_seq; Type: SEQUENCE; Schema: global; Owner: -
 --
 
 ALTER TABLE global."411_ref_amortization_rates" ALTER COLUMN rate_id ADD GENERATED ALWAYS AS IDENTITY (
@@ -1992,7 +1989,7 @@ ALTER TABLE global."411_ref_amortization_rates" ALTER COLUMN rate_id ADD GENERAT
 
 
 --
--- Name: 501_hr_arrangements; Type: TABLE; Schema: global; Owner: postgres
+-- Name: 501_hr_arrangements; Type: TABLE; Schema: global; Owner: -
 --
 
 CREATE TABLE global."501_hr_arrangements" (
@@ -2015,38 +2012,36 @@ CREATE TABLE global."501_hr_arrangements" (
 );
 
 
-ALTER TABLE global."501_hr_arrangements" OWNER TO postgres;
-
 --
--- Name: TABLE "501_hr_arrangements"; Type: COMMENT; Schema: global; Owner: postgres
+-- Name: TABLE "501_hr_arrangements"; Type: COMMENT; Schema: global; Owner: -
 --
 
 COMMENT ON TABLE global."501_hr_arrangements" IS 'Team member arrangements. Each row represents one immutable state: a specific combination of person, arrangement type, position, project, time allocation, and compensation valid for a defined period. Any change to any attribute produces a new row. valid_from/valid_to are the canonical state validity bounds — the prior four-column date model (arrangement + project dates) has been consolidated into this single pair.';
 
 
 --
--- Name: COLUMN "501_hr_arrangements".position_id; Type: COMMENT; Schema: global; Owner: postgres
+-- Name: COLUMN "501_hr_arrangements".position_id; Type: COMMENT; Schema: global; Owner: -
 --
 
 COMMENT ON COLUMN global."501_hr_arrangements".position_id IS 'Consolidated from entity_position_id and project_position_id. The position carries its own class (statutory/operational) and scope (entity_id or project_id) — separate columns were redundant.';
 
 
 --
--- Name: COLUMN "501_hr_arrangements".valid_from; Type: COMMENT; Schema: global; Owner: postgres
+-- Name: COLUMN "501_hr_arrangements".valid_from; Type: COMMENT; Schema: global; Owner: -
 --
 
 COMMENT ON COLUMN global."501_hr_arrangements".valid_from IS 'Start of this specific arrangement state. Derived from the more specific of project_valid_from or arrangement_valid_from in the prior model.';
 
 
 --
--- Name: COLUMN "501_hr_arrangements".valid_to; Type: COMMENT; Schema: global; Owner: postgres
+-- Name: COLUMN "501_hr_arrangements".valid_to; Type: COMMENT; Schema: global; Owner: -
 --
 
 COMMENT ON COLUMN global."501_hr_arrangements".valid_to IS 'End of this specific arrangement state. Derived from the more specific of project_valid_to or arrangement_valid_to in the prior model.';
 
 
 --
--- Name: 502_hr_positions; Type: TABLE; Schema: global; Owner: postgres
+-- Name: 502_hr_positions; Type: TABLE; Schema: global; Owner: -
 --
 
 CREATE TABLE global."502_hr_positions" (
@@ -2067,52 +2062,50 @@ CREATE TABLE global."502_hr_positions" (
 );
 
 
-ALTER TABLE global."502_hr_positions" OWNER TO postgres;
-
 --
--- Name: TABLE "502_hr_positions"; Type: COMMENT; Schema: global; Owner: postgres
+-- Name: TABLE "502_hr_positions"; Type: COMMENT; Schema: global; Owner: -
 --
 
 COMMENT ON TABLE global."502_hr_positions" IS 'Canonical position registry supporting two independent hierarchies: entity_position (formal statutory org structure) and project_position (project delivery structure). Hierarchy enforced within class only — cross-class superior references are prevented by the composite FK on (position_superior_id, position_class). Recursive CTE traversal produces full org/project tree from this table.';
 
 
 --
--- Name: COLUMN "502_hr_positions".position_class; Type: COMMENT; Schema: global; Owner: postgres
+-- Name: COLUMN "502_hr_positions".position_class; Type: COMMENT; Schema: global; Owner: -
 --
 
 COMMENT ON COLUMN global."502_hr_positions".position_class IS 'entity_position: formal role within legal entity — appears on statutory filings. project_position: operational role within a project delivery context.';
 
 
 --
--- Name: COLUMN "502_hr_positions".position_superior_id; Type: COMMENT; Schema: global; Owner: postgres
+-- Name: COLUMN "502_hr_positions".position_superior_id; Type: COMMENT; Schema: global; Owner: -
 --
 
 COMMENT ON COLUMN global."502_hr_positions".position_superior_id IS 'Immediate superior position within the same class. NULL denotes a root node (top of hierarchy). Composite FK enforces same-class constraint — cross-class reference fails at insert.';
 
 
 --
--- Name: COLUMN "502_hr_positions".position_description; Type: COMMENT; Schema: global; Owner: postgres
+-- Name: COLUMN "502_hr_positions".position_description; Type: COMMENT; Schema: global; Owner: -
 --
 
 COMMENT ON COLUMN global."502_hr_positions".position_description IS 'Scope, responsibilities, and authority boundaries of this position.';
 
 
 --
--- Name: COLUMN "502_hr_positions".project_id; Type: COMMENT; Schema: global; Owner: postgres
+-- Name: COLUMN "502_hr_positions".project_id; Type: COMMENT; Schema: global; Owner: -
 --
 
 COMMENT ON COLUMN global."502_hr_positions".project_id IS 'Project this position belongs to. NULL for statutory (entity-scoped) or universal positions. Mutually exclusive with entity_id.';
 
 
 --
--- Name: COLUMN "502_hr_positions".entity_id; Type: COMMENT; Schema: global; Owner: postgres
+-- Name: COLUMN "502_hr_positions".entity_id; Type: COMMENT; Schema: global; Owner: -
 --
 
 COMMENT ON COLUMN global."502_hr_positions".entity_id IS 'Entity this statutory position belongs to. NULL for operational or universal positions. Mutually exclusive with project_id.';
 
 
 --
--- Name: 602_scen_scenarios; Type: TABLE; Schema: global; Owner: postgres
+-- Name: 602_scen_scenarios; Type: TABLE; Schema: global; Owner: -
 --
 
 CREATE TABLE global."602_scen_scenarios" (
@@ -2137,59 +2130,57 @@ CREATE TABLE global."602_scen_scenarios" (
 );
 
 
-ALTER TABLE global."602_scen_scenarios" OWNER TO postgres;
-
 --
--- Name: TABLE "602_scen_scenarios"; Type: COMMENT; Schema: global; Owner: postgres
+-- Name: TABLE "602_scen_scenarios"; Type: COMMENT; Schema: global; Owner: -
 --
 
 COMMENT ON TABLE global."602_scen_scenarios" IS 'Header registry of named future projection scenarios. A Scenario is a branch of hypothetical future reality anchored at base_date. All values before base_date are authoritative and immutable. Hypothetical future values in variable tables are tagged with scenario_id.';
 
 
 --
--- Name: COLUMN "602_scen_scenarios".scenario_id; Type: COMMENT; Schema: global; Owner: postgres
+-- Name: COLUMN "602_scen_scenarios".scenario_id; Type: COMMENT; Schema: global; Owner: -
 --
 
 COMMENT ON COLUMN global."602_scen_scenarios".scenario_id IS 'Stable surrogate identity of the scenario. Referenced as scenario_id in all scenario-tagged variable rows.';
 
 
 --
--- Name: COLUMN "602_scen_scenarios".scenario_name; Type: COMMENT; Schema: global; Owner: postgres
+-- Name: COLUMN "602_scen_scenarios".scenario_name; Type: COMMENT; Schema: global; Owner: -
 --
 
 COMMENT ON COLUMN global."602_scen_scenarios".scenario_name IS 'Short unique human-readable name identifying this scenario.';
 
 
 --
--- Name: COLUMN "602_scen_scenarios".scenario_description; Type: COMMENT; Schema: global; Owner: postgres
+-- Name: COLUMN "602_scen_scenarios".scenario_description; Type: COMMENT; Schema: global; Owner: -
 --
 
 COMMENT ON COLUMN global."602_scen_scenarios".scenario_description IS 'Narrative description of the assumptions adopted in this scenario.';
 
 
 --
--- Name: COLUMN "602_scen_scenarios".base_date; Type: COMMENT; Schema: global; Owner: postgres
+-- Name: COLUMN "602_scen_scenarios".base_date; Type: COMMENT; Schema: global; Owner: -
 --
 
 COMMENT ON COLUMN global."602_scen_scenarios".base_date IS 'Temporal anchor from which this scenario projects forward. All hypothetical values tagged to this scenario must have applicable periods strictly after base_date.';
 
 
 --
--- Name: COLUMN "602_scen_scenarios".scenario_type; Type: COMMENT; Schema: global; Owner: postgres
+-- Name: COLUMN "602_scen_scenarios".scenario_type; Type: COMMENT; Schema: global; Owner: -
 --
 
 COMMENT ON COLUMN global."602_scen_scenarios".scenario_type IS 'Broad classification of this scenario. projection: general what-if or forward analysis. budget: governance-approved planning scenario — detail in gd_029_budgets. stress_test: downside or sensitivity scenario. base_case: reference baseline scenario.';
 
 
 --
--- Name: COLUMN "602_scen_scenarios".scenario_status; Type: COMMENT; Schema: global; Owner: postgres
+-- Name: COLUMN "602_scen_scenarios".scenario_status; Type: COMMENT; Schema: global; Owner: -
 --
 
 COMMENT ON COLUMN global."602_scen_scenarios".scenario_status IS 'Governance lifecycle status of this scenario. draft → approved → superseded/archived. Validated by fn_is_valid_scenario_status against gd_007_status_registry.';
 
 
 --
--- Name: gd_001_events_event_id_seq; Type: SEQUENCE; Schema: global; Owner: postgres
+-- Name: gd_001_events_event_id_seq; Type: SEQUENCE; Schema: global; Owner: -
 --
 
 CREATE SEQUENCE global.gd_001_events_event_id_seq
@@ -2200,17 +2191,15 @@ CREATE SEQUENCE global.gd_001_events_event_id_seq
     CACHE 1;
 
 
-ALTER SEQUENCE global.gd_001_events_event_id_seq OWNER TO postgres;
-
 --
--- Name: gd_001_events_event_id_seq; Type: SEQUENCE OWNED BY; Schema: global; Owner: postgres
+-- Name: gd_001_events_event_id_seq; Type: SEQUENCE OWNED BY; Schema: global; Owner: -
 --
 
 ALTER SEQUENCE global.gd_001_events_event_id_seq OWNED BY global."301_evt_events".event_id;
 
 
 --
--- Name: gd_002_primitive_transitions_primitive_transition_id_seq; Type: SEQUENCE; Schema: global; Owner: postgres
+-- Name: gd_002_primitive_transitions_primitive_transition_id_seq; Type: SEQUENCE; Schema: global; Owner: -
 --
 
 CREATE SEQUENCE global.gd_002_primitive_transitions_primitive_transition_id_seq
@@ -2221,17 +2210,15 @@ CREATE SEQUENCE global.gd_002_primitive_transitions_primitive_transition_id_seq
     CACHE 1;
 
 
-ALTER SEQUENCE global.gd_002_primitive_transitions_primitive_transition_id_seq OWNER TO postgres;
-
 --
--- Name: gd_002_primitive_transitions_primitive_transition_id_seq; Type: SEQUENCE OWNED BY; Schema: global; Owner: postgres
+-- Name: gd_002_primitive_transitions_primitive_transition_id_seq; Type: SEQUENCE OWNED BY; Schema: global; Owner: -
 --
 
 ALTER SEQUENCE global.gd_002_primitive_transitions_primitive_transition_id_seq OWNED BY global."302_evt_primitive_transitions".primitive_transition_id;
 
 
 --
--- Name: gd_004_entities_entity_id_seq; Type: SEQUENCE; Schema: global; Owner: postgres
+-- Name: gd_004_entities_entity_id_seq; Type: SEQUENCE; Schema: global; Owner: -
 --
 
 CREATE SEQUENCE global.gd_004_entities_entity_id_seq
@@ -2242,17 +2229,15 @@ CREATE SEQUENCE global.gd_004_entities_entity_id_seq
     CACHE 1;
 
 
-ALTER SEQUENCE global.gd_004_entities_entity_id_seq OWNER TO postgres;
-
 --
--- Name: gd_004_entities_entity_id_seq; Type: SEQUENCE OWNED BY; Schema: global; Owner: postgres
+-- Name: gd_004_entities_entity_id_seq; Type: SEQUENCE OWNED BY; Schema: global; Owner: -
 --
 
 ALTER SEQUENCE global.gd_004_entities_entity_id_seq OWNED BY global."001_core_entities".entity_id;
 
 
 --
--- Name: gd_005_ruleset_lines_line_id_seq; Type: SEQUENCE; Schema: global; Owner: postgres
+-- Name: gd_005_ruleset_lines_line_id_seq; Type: SEQUENCE; Schema: global; Owner: -
 --
 
 CREATE SEQUENCE global.gd_005_ruleset_lines_line_id_seq
@@ -2263,17 +2248,15 @@ CREATE SEQUENCE global.gd_005_ruleset_lines_line_id_seq
     CACHE 1;
 
 
-ALTER SEQUENCE global.gd_005_ruleset_lines_line_id_seq OWNER TO postgres;
-
 --
--- Name: gd_005_ruleset_lines_line_id_seq; Type: SEQUENCE OWNED BY; Schema: global; Owner: postgres
+-- Name: gd_005_ruleset_lines_line_id_seq; Type: SEQUENCE OWNED BY; Schema: global; Owner: -
 --
 
 ALTER SEQUENCE global.gd_005_ruleset_lines_line_id_seq OWNED BY global."203_fin_ruleset_lines".line_id;
 
 
 --
--- Name: gd_006_commit_records_commit_id_seq; Type: SEQUENCE; Schema: global; Owner: postgres
+-- Name: gd_006_commit_records_commit_id_seq; Type: SEQUENCE; Schema: global; Owner: -
 --
 
 CREATE SEQUENCE global.gd_006_commit_records_commit_id_seq
@@ -2284,17 +2267,15 @@ CREATE SEQUENCE global.gd_006_commit_records_commit_id_seq
     CACHE 1;
 
 
-ALTER SEQUENCE global.gd_006_commit_records_commit_id_seq OWNER TO postgres;
-
 --
--- Name: gd_006_commit_records_commit_id_seq; Type: SEQUENCE OWNED BY; Schema: global; Owner: postgres
+-- Name: gd_006_commit_records_commit_id_seq; Type: SEQUENCE OWNED BY; Schema: global; Owner: -
 --
 
 ALTER SEQUENCE global.gd_006_commit_records_commit_id_seq OWNED BY global."104_gov_commits".commit_id;
 
 
 --
--- Name: gd_008_governance_identities_governance_identity_id_seq; Type: SEQUENCE; Schema: global; Owner: postgres
+-- Name: gd_008_governance_identities_governance_identity_id_seq; Type: SEQUENCE; Schema: global; Owner: -
 --
 
 CREATE SEQUENCE global.gd_008_governance_identities_governance_identity_id_seq
@@ -2305,17 +2286,15 @@ CREATE SEQUENCE global.gd_008_governance_identities_governance_identity_id_seq
     CACHE 1;
 
 
-ALTER SEQUENCE global.gd_008_governance_identities_governance_identity_id_seq OWNER TO postgres;
-
 --
--- Name: gd_008_governance_identities_governance_identity_id_seq; Type: SEQUENCE OWNED BY; Schema: global; Owner: postgres
+-- Name: gd_008_governance_identities_governance_identity_id_seq; Type: SEQUENCE OWNED BY; Schema: global; Owner: -
 --
 
 ALTER SEQUENCE global.gd_008_governance_identities_governance_identity_id_seq OWNED BY global."101_gov_identities".governance_identity_id;
 
 
 --
--- Name: gd_011_holidays_holiday_id_seq; Type: SEQUENCE; Schema: global; Owner: postgres
+-- Name: gd_011_holidays_holiday_id_seq; Type: SEQUENCE; Schema: global; Owner: -
 --
 
 CREATE SEQUENCE global.gd_011_holidays_holiday_id_seq
@@ -2326,17 +2305,15 @@ CREATE SEQUENCE global.gd_011_holidays_holiday_id_seq
     CACHE 1;
 
 
-ALTER SEQUENCE global.gd_011_holidays_holiday_id_seq OWNER TO postgres;
-
 --
--- Name: gd_011_holidays_holiday_id_seq; Type: SEQUENCE OWNED BY; Schema: global; Owner: postgres
+-- Name: gd_011_holidays_holiday_id_seq; Type: SEQUENCE OWNED BY; Schema: global; Owner: -
 --
 
 ALTER SEQUENCE global.gd_011_holidays_holiday_id_seq OWNED BY global."410_cal_holidays".holiday_id;
 
 
 --
--- Name: gd_012_currency_registry_currency_id_seq; Type: SEQUENCE; Schema: global; Owner: postgres
+-- Name: gd_012_currency_registry_currency_id_seq; Type: SEQUENCE; Schema: global; Owner: -
 --
 
 CREATE SEQUENCE global.gd_012_currency_registry_currency_id_seq
@@ -2347,17 +2324,15 @@ CREATE SEQUENCE global.gd_012_currency_registry_currency_id_seq
     CACHE 1;
 
 
-ALTER SEQUENCE global.gd_012_currency_registry_currency_id_seq OWNER TO postgres;
-
 --
--- Name: gd_012_currency_registry_currency_id_seq; Type: SEQUENCE OWNED BY; Schema: global; Owner: postgres
+-- Name: gd_012_currency_registry_currency_id_seq; Type: SEQUENCE OWNED BY; Schema: global; Owner: -
 --
 
 ALTER SEQUENCE global.gd_012_currency_registry_currency_id_seq OWNED BY global."403_ref_currencies".currency_id;
 
 
 --
--- Name: gd_013_people_person_id_seq; Type: SEQUENCE; Schema: global; Owner: postgres
+-- Name: gd_013_people_person_id_seq; Type: SEQUENCE; Schema: global; Owner: -
 --
 
 CREATE SEQUENCE global.gd_013_people_person_id_seq
@@ -2368,17 +2343,15 @@ CREATE SEQUENCE global.gd_013_people_person_id_seq
     CACHE 1;
 
 
-ALTER SEQUENCE global.gd_013_people_person_id_seq OWNER TO postgres;
-
 --
--- Name: gd_013_people_person_id_seq; Type: SEQUENCE OWNED BY; Schema: global; Owner: postgres
+-- Name: gd_013_people_person_id_seq; Type: SEQUENCE OWNED BY; Schema: global; Owner: -
 --
 
 ALTER SEQUENCE global.gd_013_people_person_id_seq OWNED BY global."002_core_people".person_id;
 
 
 --
--- Name: gd_014_inflation_rates_inflation_rate_id_seq; Type: SEQUENCE; Schema: global; Owner: postgres
+-- Name: gd_014_inflation_rates_inflation_rate_id_seq; Type: SEQUENCE; Schema: global; Owner: -
 --
 
 ALTER TABLE global."402_ref_inflation_rates" ALTER COLUMN inflation_rate_id ADD GENERATED BY DEFAULT AS IDENTITY (
@@ -2392,7 +2365,7 @@ ALTER TABLE global."402_ref_inflation_rates" ALTER COLUMN inflation_rate_id ADD 
 
 
 --
--- Name: gd_015_exchange_rates_rate_id_seq; Type: SEQUENCE; Schema: global; Owner: postgres
+-- Name: gd_015_exchange_rates_rate_id_seq; Type: SEQUENCE; Schema: global; Owner: -
 --
 
 CREATE SEQUENCE global.gd_015_exchange_rates_rate_id_seq
@@ -2403,17 +2376,15 @@ CREATE SEQUENCE global.gd_015_exchange_rates_rate_id_seq
     CACHE 1;
 
 
-ALTER SEQUENCE global.gd_015_exchange_rates_rate_id_seq OWNER TO postgres;
-
 --
--- Name: gd_015_exchange_rates_rate_id_seq; Type: SEQUENCE OWNED BY; Schema: global; Owner: postgres
+-- Name: gd_015_exchange_rates_rate_id_seq; Type: SEQUENCE OWNED BY; Schema: global; Owner: -
 --
 
 ALTER SEQUENCE global.gd_015_exchange_rates_rate_id_seq OWNED BY global."401_ref_exchange_rates".rate_id;
 
 
 --
--- Name: gd_017_naming_conventions_naming_id_seq; Type: SEQUENCE; Schema: global; Owner: postgres
+-- Name: gd_017_naming_conventions_naming_id_seq; Type: SEQUENCE; Schema: global; Owner: -
 --
 
 CREATE SEQUENCE global.gd_017_naming_conventions_naming_id_seq
@@ -2424,17 +2395,15 @@ CREATE SEQUENCE global.gd_017_naming_conventions_naming_id_seq
     CACHE 1;
 
 
-ALTER SEQUENCE global.gd_017_naming_conventions_naming_id_seq OWNER TO postgres;
-
 --
--- Name: gd_017_naming_conventions_naming_id_seq; Type: SEQUENCE OWNED BY; Schema: global; Owner: postgres
+-- Name: gd_017_naming_conventions_naming_id_seq; Type: SEQUENCE OWNED BY; Schema: global; Owner: -
 --
 
 ALTER SEQUENCE global.gd_017_naming_conventions_naming_id_seq OWNED BY global."405_ref_names".naming_id;
 
 
 --
--- Name: gd_020_scenarios_scenario_id_seq; Type: SEQUENCE; Schema: global; Owner: postgres
+-- Name: gd_020_scenarios_scenario_id_seq; Type: SEQUENCE; Schema: global; Owner: -
 --
 
 ALTER TABLE global."602_scen_scenarios" ALTER COLUMN scenario_id ADD GENERATED BY DEFAULT AS IDENTITY (
@@ -2448,7 +2417,7 @@ ALTER TABLE global."602_scen_scenarios" ALTER COLUMN scenario_id ADD GENERATED B
 
 
 --
--- Name: gd_021_proposals_proposal_id_seq; Type: SEQUENCE; Schema: global; Owner: postgres
+-- Name: gd_021_proposals_proposal_id_seq; Type: SEQUENCE; Schema: global; Owner: -
 --
 
 ALTER TABLE global."102_gov_proposals" ALTER COLUMN proposal_id ADD GENERATED BY DEFAULT AS IDENTITY (
@@ -2462,7 +2431,7 @@ ALTER TABLE global."102_gov_proposals" ALTER COLUMN proposal_id ADD GENERATED BY
 
 
 --
--- Name: gd_022_delegations_delegation_id_seq; Type: SEQUENCE; Schema: global; Owner: postgres
+-- Name: gd_022_delegations_delegation_id_seq; Type: SEQUENCE; Schema: global; Owner: -
 --
 
 ALTER TABLE global."103_gov_delegations" ALTER COLUMN delegation_id ADD GENERATED BY DEFAULT AS IDENTITY (
@@ -2476,7 +2445,7 @@ ALTER TABLE global."103_gov_delegations" ALTER COLUMN delegation_id ADD GENERATE
 
 
 --
--- Name: gd_025_projects_project_id_seq; Type: SEQUENCE; Schema: global; Owner: postgres
+-- Name: gd_025_projects_project_id_seq; Type: SEQUENCE; Schema: global; Owner: -
 --
 
 ALTER TABLE global."003_core_projects" ALTER COLUMN project_id ADD GENERATED BY DEFAULT AS IDENTITY (
@@ -2490,7 +2459,7 @@ ALTER TABLE global."003_core_projects" ALTER COLUMN project_id ADD GENERATED BY 
 
 
 --
--- Name: gd_026_teammembers_arrangement_id_seq1; Type: SEQUENCE; Schema: global; Owner: postgres
+-- Name: gd_026_teammembers_arrangement_id_seq1; Type: SEQUENCE; Schema: global; Owner: -
 --
 
 ALTER TABLE global."501_hr_arrangements" ALTER COLUMN arrangement_id ADD GENERATED BY DEFAULT AS IDENTITY (
@@ -2504,7 +2473,7 @@ ALTER TABLE global."501_hr_arrangements" ALTER COLUMN arrangement_id ADD GENERAT
 
 
 --
--- Name: gd_027_positions_position_id_seq; Type: SEQUENCE; Schema: global; Owner: postgres
+-- Name: gd_027_positions_position_id_seq; Type: SEQUENCE; Schema: global; Owner: -
 --
 
 ALTER TABLE global."502_hr_positions" ALTER COLUMN position_id ADD GENERATED BY DEFAULT AS IDENTITY (
@@ -2518,7 +2487,7 @@ ALTER TABLE global."502_hr_positions" ALTER COLUMN position_id ADD GENERATED BY 
 
 
 --
--- Name: view_001_gamma_deliverable; Type: VIEW; Schema: global; Owner: postgres
+-- Name: view_001_gamma_deliverable; Type: VIEW; Schema: global; Owner: -
 --
 
 CREATE VIEW global.view_001_gamma_deliverable AS
@@ -2540,87 +2509,85 @@ CREATE VIEW global.view_001_gamma_deliverable AS
   ORDER BY p.primitive_transition_id, ccy.currency_code;
 
 
-ALTER VIEW global.view_001_gamma_deliverable OWNER TO postgres;
-
 --
--- Name: 001_core_entities entity_id; Type: DEFAULT; Schema: global; Owner: postgres
+-- Name: 001_core_entities entity_id; Type: DEFAULT; Schema: global; Owner: -
 --
 
 ALTER TABLE ONLY global."001_core_entities" ALTER COLUMN entity_id SET DEFAULT nextval('global.gd_004_entities_entity_id_seq'::regclass);
 
 
 --
--- Name: 002_core_people person_id; Type: DEFAULT; Schema: global; Owner: postgres
+-- Name: 002_core_people person_id; Type: DEFAULT; Schema: global; Owner: -
 --
 
 ALTER TABLE ONLY global."002_core_people" ALTER COLUMN person_id SET DEFAULT nextval('global.gd_013_people_person_id_seq'::regclass);
 
 
 --
--- Name: 101_gov_identities governance_identity_id; Type: DEFAULT; Schema: global; Owner: postgres
+-- Name: 101_gov_identities governance_identity_id; Type: DEFAULT; Schema: global; Owner: -
 --
 
 ALTER TABLE ONLY global."101_gov_identities" ALTER COLUMN governance_identity_id SET DEFAULT nextval('global.gd_008_governance_identities_governance_identity_id_seq'::regclass);
 
 
 --
--- Name: 104_gov_commits commit_id; Type: DEFAULT; Schema: global; Owner: postgres
+-- Name: 104_gov_commits commit_id; Type: DEFAULT; Schema: global; Owner: -
 --
 
 ALTER TABLE ONLY global."104_gov_commits" ALTER COLUMN commit_id SET DEFAULT nextval('global.gd_006_commit_records_commit_id_seq'::regclass);
 
 
 --
--- Name: 203_fin_ruleset_lines line_id; Type: DEFAULT; Schema: global; Owner: postgres
+-- Name: 203_fin_ruleset_lines line_id; Type: DEFAULT; Schema: global; Owner: -
 --
 
 ALTER TABLE ONLY global."203_fin_ruleset_lines" ALTER COLUMN line_id SET DEFAULT nextval('global.gd_005_ruleset_lines_line_id_seq'::regclass);
 
 
 --
--- Name: 301_evt_events event_id; Type: DEFAULT; Schema: global; Owner: postgres
+-- Name: 301_evt_events event_id; Type: DEFAULT; Schema: global; Owner: -
 --
 
 ALTER TABLE ONLY global."301_evt_events" ALTER COLUMN event_id SET DEFAULT nextval('global.gd_001_events_event_id_seq'::regclass);
 
 
 --
--- Name: 302_evt_primitive_transitions primitive_transition_id; Type: DEFAULT; Schema: global; Owner: postgres
+-- Name: 302_evt_primitive_transitions primitive_transition_id; Type: DEFAULT; Schema: global; Owner: -
 --
 
 ALTER TABLE ONLY global."302_evt_primitive_transitions" ALTER COLUMN primitive_transition_id SET DEFAULT nextval('global.gd_002_primitive_transitions_primitive_transition_id_seq'::regclass);
 
 
 --
--- Name: 401_ref_exchange_rates rate_id; Type: DEFAULT; Schema: global; Owner: postgres
+-- Name: 401_ref_exchange_rates rate_id; Type: DEFAULT; Schema: global; Owner: -
 --
 
 ALTER TABLE ONLY global."401_ref_exchange_rates" ALTER COLUMN rate_id SET DEFAULT nextval('global.gd_015_exchange_rates_rate_id_seq'::regclass);
 
 
 --
--- Name: 403_ref_currencies currency_id; Type: DEFAULT; Schema: global; Owner: postgres
+-- Name: 403_ref_currencies currency_id; Type: DEFAULT; Schema: global; Owner: -
 --
 
 ALTER TABLE ONLY global."403_ref_currencies" ALTER COLUMN currency_id SET DEFAULT nextval('global.gd_012_currency_registry_currency_id_seq'::regclass);
 
 
 --
--- Name: 405_ref_names naming_id; Type: DEFAULT; Schema: global; Owner: postgres
+-- Name: 405_ref_names naming_id; Type: DEFAULT; Schema: global; Owner: -
 --
 
 ALTER TABLE ONLY global."405_ref_names" ALTER COLUMN naming_id SET DEFAULT nextval('global.gd_017_naming_conventions_naming_id_seq'::regclass);
 
 
 --
--- Name: 410_cal_holidays holiday_id; Type: DEFAULT; Schema: global; Owner: postgres
+-- Name: 410_cal_holidays holiday_id; Type: DEFAULT; Schema: global; Owner: -
 --
 
 ALTER TABLE ONLY global."410_cal_holidays" ALTER COLUMN holiday_id SET DEFAULT nextval('global.gd_011_holidays_holiday_id_seq'::regclass);
 
 
 --
--- Name: log log_pkey; Type: CONSTRAINT; Schema: audit; Owner: postgres
+-- Name: log log_pkey; Type: CONSTRAINT; Schema: audit; Owner: -
 --
 
 ALTER TABLE ONLY audit.log
@@ -2628,7 +2595,7 @@ ALTER TABLE ONLY audit.log
 
 
 --
--- Name: 105_gov_shareholdings 105_gov_shareholdings_pkey; Type: CONSTRAINT; Schema: global; Owner: postgres
+-- Name: 105_gov_shareholdings 105_gov_shareholdings_pkey; Type: CONSTRAINT; Schema: global; Owner: -
 --
 
 ALTER TABLE ONLY global."105_gov_shareholdings"
@@ -2636,7 +2603,7 @@ ALTER TABLE ONLY global."105_gov_shareholdings"
 
 
 --
--- Name: 411_ref_amortization_rates 411_ref_amortization_rates_pkey; Type: CONSTRAINT; Schema: global; Owner: postgres
+-- Name: 411_ref_amortization_rates 411_ref_amortization_rates_pkey; Type: CONSTRAINT; Schema: global; Owner: -
 --
 
 ALTER TABLE ONLY global."411_ref_amortization_rates"
@@ -2644,7 +2611,7 @@ ALTER TABLE ONLY global."411_ref_amortization_rates"
 
 
 --
--- Name: 301_evt_events gd_001_events_pk; Type: CONSTRAINT; Schema: global; Owner: postgres
+-- Name: 301_evt_events gd_001_events_pk; Type: CONSTRAINT; Schema: global; Owner: -
 --
 
 ALTER TABLE ONLY global."301_evt_events"
@@ -2652,7 +2619,7 @@ ALTER TABLE ONLY global."301_evt_events"
 
 
 --
--- Name: 301_evt_events gd_001_events_replay_sequence_uq; Type: CONSTRAINT; Schema: global; Owner: postgres
+-- Name: 301_evt_events gd_001_events_replay_sequence_uq; Type: CONSTRAINT; Schema: global; Owner: -
 --
 
 ALTER TABLE ONLY global."301_evt_events"
@@ -2660,7 +2627,7 @@ ALTER TABLE ONLY global."301_evt_events"
 
 
 --
--- Name: 302_evt_primitive_transitions gd_002_primitive_transitions_pk; Type: CONSTRAINT; Schema: global; Owner: postgres
+-- Name: 302_evt_primitive_transitions gd_002_primitive_transitions_pk; Type: CONSTRAINT; Schema: global; Owner: -
 --
 
 ALTER TABLE ONLY global."302_evt_primitive_transitions"
@@ -2668,7 +2635,7 @@ ALTER TABLE ONLY global."302_evt_primitive_transitions"
 
 
 --
--- Name: 001_core_entities gd_003_entities_entity_reg_number_uq; Type: CONSTRAINT; Schema: global; Owner: postgres
+-- Name: 001_core_entities gd_003_entities_entity_reg_number_uq; Type: CONSTRAINT; Schema: global; Owner: -
 --
 
 ALTER TABLE ONLY global."001_core_entities"
@@ -2676,7 +2643,7 @@ ALTER TABLE ONLY global."001_core_entities"
 
 
 --
--- Name: 001_core_entities gd_003_entities_pk; Type: CONSTRAINT; Schema: global; Owner: postgres
+-- Name: 001_core_entities gd_003_entities_pk; Type: CONSTRAINT; Schema: global; Owner: -
 --
 
 ALTER TABLE ONLY global."001_core_entities"
@@ -2684,7 +2651,7 @@ ALTER TABLE ONLY global."001_core_entities"
 
 
 --
--- Name: 401_ref_exchange_rates gd_004_exchange_rates_pk; Type: CONSTRAINT; Schema: global; Owner: postgres
+-- Name: 401_ref_exchange_rates gd_004_exchange_rates_pk; Type: CONSTRAINT; Schema: global; Owner: -
 --
 
 ALTER TABLE ONLY global."401_ref_exchange_rates"
@@ -2692,7 +2659,7 @@ ALTER TABLE ONLY global."401_ref_exchange_rates"
 
 
 --
--- Name: 401_ref_exchange_rates gd_004_exchange_rates_unique_rate; Type: CONSTRAINT; Schema: global; Owner: postgres
+-- Name: 401_ref_exchange_rates gd_004_exchange_rates_unique_rate; Type: CONSTRAINT; Schema: global; Owner: -
 --
 
 ALTER TABLE ONLY global."401_ref_exchange_rates"
@@ -2700,7 +2667,7 @@ ALTER TABLE ONLY global."401_ref_exchange_rates"
 
 
 --
--- Name: 104_gov_commits gd_005_commit_records_pk; Type: CONSTRAINT; Schema: global; Owner: postgres
+-- Name: 104_gov_commits gd_005_commit_records_pk; Type: CONSTRAINT; Schema: global; Owner: -
 --
 
 ALTER TABLE ONLY global."104_gov_commits"
@@ -2708,7 +2675,7 @@ ALTER TABLE ONLY global."104_gov_commits"
 
 
 --
--- Name: 206_fin_allocation_rules gd_006_alloc_pk; Type: CONSTRAINT; Schema: global; Owner: postgres
+-- Name: 206_fin_allocation_rules gd_006_alloc_pk; Type: CONSTRAINT; Schema: global; Owner: -
 --
 
 ALTER TABLE ONLY global."206_fin_allocation_rules"
@@ -2716,7 +2683,7 @@ ALTER TABLE ONLY global."206_fin_allocation_rules"
 
 
 --
--- Name: 407_ref_statuses gd_006_status_registry_pk; Type: CONSTRAINT; Schema: global; Owner: postgres
+-- Name: 407_ref_statuses gd_006_status_registry_pk; Type: CONSTRAINT; Schema: global; Owner: -
 --
 
 ALTER TABLE ONLY global."407_ref_statuses"
@@ -2724,7 +2691,7 @@ ALTER TABLE ONLY global."407_ref_statuses"
 
 
 --
--- Name: 002_core_people gd_007_people_person_code_uq; Type: CONSTRAINT; Schema: global; Owner: postgres
+-- Name: 002_core_people gd_007_people_person_code_uq; Type: CONSTRAINT; Schema: global; Owner: -
 --
 
 ALTER TABLE ONLY global."002_core_people"
@@ -2732,7 +2699,7 @@ ALTER TABLE ONLY global."002_core_people"
 
 
 --
--- Name: 002_core_people gd_007_people_pk; Type: CONSTRAINT; Schema: global; Owner: postgres
+-- Name: 002_core_people gd_007_people_pk; Type: CONSTRAINT; Schema: global; Owner: -
 --
 
 ALTER TABLE ONLY global."002_core_people"
@@ -2740,7 +2707,7 @@ ALTER TABLE ONLY global."002_core_people"
 
 
 --
--- Name: 202_fin_rulesets gd_008_ruleset_registry_pk; Type: CONSTRAINT; Schema: global; Owner: postgres
+-- Name: 202_fin_rulesets gd_008_ruleset_registry_pk; Type: CONSTRAINT; Schema: global; Owner: -
 --
 
 ALTER TABLE ONLY global."202_fin_rulesets"
@@ -2748,7 +2715,7 @@ ALTER TABLE ONLY global."202_fin_rulesets"
 
 
 --
--- Name: 203_fin_ruleset_lines gd_009_ruleset_lines_pk; Type: CONSTRAINT; Schema: global; Owner: postgres
+-- Name: 203_fin_ruleset_lines gd_009_ruleset_lines_pk; Type: CONSTRAINT; Schema: global; Owner: -
 --
 
 ALTER TABLE ONLY global."203_fin_ruleset_lines"
@@ -2756,7 +2723,7 @@ ALTER TABLE ONLY global."203_fin_ruleset_lines"
 
 
 --
--- Name: 410_cal_holidays gd_011_holidays_pk; Type: CONSTRAINT; Schema: global; Owner: postgres
+-- Name: 410_cal_holidays gd_011_holidays_pk; Type: CONSTRAINT; Schema: global; Owner: -
 --
 
 ALTER TABLE ONLY global."410_cal_holidays"
@@ -2764,7 +2731,7 @@ ALTER TABLE ONLY global."410_cal_holidays"
 
 
 --
--- Name: 410_cal_holidays gd_011_holidays_unique; Type: CONSTRAINT; Schema: global; Owner: postgres
+-- Name: 410_cal_holidays gd_011_holidays_unique; Type: CONSTRAINT; Schema: global; Owner: -
 --
 
 ALTER TABLE ONLY global."410_cal_holidays"
@@ -2772,7 +2739,7 @@ ALTER TABLE ONLY global."410_cal_holidays"
 
 
 --
--- Name: 403_ref_currencies gd_012_currency_registry_iso_alpha_3_uq; Type: CONSTRAINT; Schema: global; Owner: postgres
+-- Name: 403_ref_currencies gd_012_currency_registry_iso_alpha_3_uq; Type: CONSTRAINT; Schema: global; Owner: -
 --
 
 ALTER TABLE ONLY global."403_ref_currencies"
@@ -2780,7 +2747,7 @@ ALTER TABLE ONLY global."403_ref_currencies"
 
 
 --
--- Name: 403_ref_currencies gd_012_currency_registry_pk; Type: CONSTRAINT; Schema: global; Owner: postgres
+-- Name: 403_ref_currencies gd_012_currency_registry_pk; Type: CONSTRAINT; Schema: global; Owner: -
 --
 
 ALTER TABLE ONLY global."403_ref_currencies"
@@ -2788,7 +2755,7 @@ ALTER TABLE ONLY global."403_ref_currencies"
 
 
 --
--- Name: 101_gov_identities gd_013_governance_identities_identity_code_uq; Type: CONSTRAINT; Schema: global; Owner: postgres
+-- Name: 101_gov_identities gd_013_governance_identities_identity_code_uq; Type: CONSTRAINT; Schema: global; Owner: -
 --
 
 ALTER TABLE ONLY global."101_gov_identities"
@@ -2796,7 +2763,7 @@ ALTER TABLE ONLY global."101_gov_identities"
 
 
 --
--- Name: 101_gov_identities gd_013_governance_identities_pk; Type: CONSTRAINT; Schema: global; Owner: postgres
+-- Name: 101_gov_identities gd_013_governance_identities_pk; Type: CONSTRAINT; Schema: global; Owner: -
 --
 
 ALTER TABLE ONLY global."101_gov_identities"
@@ -2804,7 +2771,7 @@ ALTER TABLE ONLY global."101_gov_identities"
 
 
 --
--- Name: 404_ref_rate_sources gd_014_rate_codes_pkey; Type: CONSTRAINT; Schema: global; Owner: postgres
+-- Name: 404_ref_rate_sources gd_014_rate_codes_pkey; Type: CONSTRAINT; Schema: global; Owner: -
 --
 
 ALTER TABLE ONLY global."404_ref_rate_sources"
@@ -2812,7 +2779,7 @@ ALTER TABLE ONLY global."404_ref_rate_sources"
 
 
 --
--- Name: 405_ref_names gd_017_naming_conventions_pk; Type: CONSTRAINT; Schema: global; Owner: postgres
+-- Name: 405_ref_names gd_017_naming_conventions_pk; Type: CONSTRAINT; Schema: global; Owner: -
 --
 
 ALTER TABLE ONLY global."405_ref_names"
@@ -2820,7 +2787,7 @@ ALTER TABLE ONLY global."405_ref_names"
 
 
 --
--- Name: 405_ref_names gd_017_naming_conventions_unique; Type: CONSTRAINT; Schema: global; Owner: postgres
+-- Name: 405_ref_names gd_017_naming_conventions_unique; Type: CONSTRAINT; Schema: global; Owner: -
 --
 
 ALTER TABLE ONLY global."405_ref_names"
@@ -2828,7 +2795,7 @@ ALTER TABLE ONLY global."405_ref_names"
 
 
 --
--- Name: 406_ref_pt_types gd_019_pt_types_pkey; Type: CONSTRAINT; Schema: global; Owner: postgres
+-- Name: 406_ref_pt_types gd_019_pt_types_pkey; Type: CONSTRAINT; Schema: global; Owner: -
 --
 
 ALTER TABLE ONLY global."406_ref_pt_types"
@@ -2836,7 +2803,7 @@ ALTER TABLE ONLY global."406_ref_pt_types"
 
 
 --
--- Name: 602_scen_scenarios gd_020_scenarios_pkey; Type: CONSTRAINT; Schema: global; Owner: postgres
+-- Name: 602_scen_scenarios gd_020_scenarios_pkey; Type: CONSTRAINT; Schema: global; Owner: -
 --
 
 ALTER TABLE ONLY global."602_scen_scenarios"
@@ -2844,7 +2811,7 @@ ALTER TABLE ONLY global."602_scen_scenarios"
 
 
 --
--- Name: 602_scen_scenarios gd_020_scenarios_scenario_name_uq; Type: CONSTRAINT; Schema: global; Owner: postgres
+-- Name: 602_scen_scenarios gd_020_scenarios_scenario_name_uq; Type: CONSTRAINT; Schema: global; Owner: -
 --
 
 ALTER TABLE ONLY global."602_scen_scenarios"
@@ -2852,7 +2819,7 @@ ALTER TABLE ONLY global."602_scen_scenarios"
 
 
 --
--- Name: 102_gov_proposals gd_021_proposals_pkey; Type: CONSTRAINT; Schema: global; Owner: postgres
+-- Name: 102_gov_proposals gd_021_proposals_pkey; Type: CONSTRAINT; Schema: global; Owner: -
 --
 
 ALTER TABLE ONLY global."102_gov_proposals"
@@ -2860,7 +2827,7 @@ ALTER TABLE ONLY global."102_gov_proposals"
 
 
 --
--- Name: 103_gov_delegations gd_022_delegations_pkey; Type: CONSTRAINT; Schema: global; Owner: postgres
+-- Name: 103_gov_delegations gd_022_delegations_pkey; Type: CONSTRAINT; Schema: global; Owner: -
 --
 
 ALTER TABLE ONLY global."103_gov_delegations"
@@ -2868,7 +2835,7 @@ ALTER TABLE ONLY global."103_gov_delegations"
 
 
 --
--- Name: 408_ref_event_types gd_023_event_types_pkey; Type: CONSTRAINT; Schema: global; Owner: postgres
+-- Name: 408_ref_event_types gd_023_event_types_pkey; Type: CONSTRAINT; Schema: global; Owner: -
 --
 
 ALTER TABLE ONLY global."408_ref_event_types"
@@ -2876,7 +2843,7 @@ ALTER TABLE ONLY global."408_ref_event_types"
 
 
 --
--- Name: 410_ref_arrangement_types gd_024_legal_arrangement_types_pkey; Type: CONSTRAINT; Schema: global; Owner: postgres
+-- Name: 410_ref_arrangement_types gd_024_legal_arrangement_types_pkey; Type: CONSTRAINT; Schema: global; Owner: -
 --
 
 ALTER TABLE ONLY global."410_ref_arrangement_types"
@@ -2884,7 +2851,7 @@ ALTER TABLE ONLY global."410_ref_arrangement_types"
 
 
 --
--- Name: 003_core_projects gd_025_projects_code_uq; Type: CONSTRAINT; Schema: global; Owner: postgres
+-- Name: 003_core_projects gd_025_projects_code_uq; Type: CONSTRAINT; Schema: global; Owner: -
 --
 
 ALTER TABLE ONLY global."003_core_projects"
@@ -2892,7 +2859,7 @@ ALTER TABLE ONLY global."003_core_projects"
 
 
 --
--- Name: 003_core_projects gd_025_projects_pkey; Type: CONSTRAINT; Schema: global; Owner: postgres
+-- Name: 003_core_projects gd_025_projects_pkey; Type: CONSTRAINT; Schema: global; Owner: -
 --
 
 ALTER TABLE ONLY global."003_core_projects"
@@ -2900,7 +2867,7 @@ ALTER TABLE ONLY global."003_core_projects"
 
 
 --
--- Name: 501_hr_arrangements gd_026_tm_pkey; Type: CONSTRAINT; Schema: global; Owner: postgres
+-- Name: 501_hr_arrangements gd_026_tm_pkey; Type: CONSTRAINT; Schema: global; Owner: -
 --
 
 ALTER TABLE ONLY global."501_hr_arrangements"
@@ -2908,7 +2875,7 @@ ALTER TABLE ONLY global."501_hr_arrangements"
 
 
 --
--- Name: 502_hr_positions gd_027_positions_pkey; Type: CONSTRAINT; Schema: global; Owner: postgres
+-- Name: 502_hr_positions gd_027_positions_pkey; Type: CONSTRAINT; Schema: global; Owner: -
 --
 
 ALTER TABLE ONLY global."502_hr_positions"
@@ -2916,7 +2883,7 @@ ALTER TABLE ONLY global."502_hr_positions"
 
 
 --
--- Name: 409_ref_coa_account_types gd_028_coa_account_types_pkey; Type: CONSTRAINT; Schema: global; Owner: postgres
+-- Name: 409_ref_coa_account_types gd_028_coa_account_types_pkey; Type: CONSTRAINT; Schema: global; Owner: -
 --
 
 ALTER TABLE ONLY global."409_ref_coa_account_types"
@@ -2924,7 +2891,7 @@ ALTER TABLE ONLY global."409_ref_coa_account_types"
 
 
 --
--- Name: 201_fin_coa pk_fin_coa; Type: CONSTRAINT; Schema: global; Owner: postgres
+-- Name: 201_fin_coa pk_fin_coa; Type: CONSTRAINT; Schema: global; Owner: -
 --
 
 ALTER TABLE ONLY global."201_fin_coa"
@@ -2932,7 +2899,7 @@ ALTER TABLE ONLY global."201_fin_coa"
 
 
 --
--- Name: 201_fin_coa uq_fin_coa_set_code; Type: CONSTRAINT; Schema: global; Owner: postgres
+-- Name: 201_fin_coa uq_fin_coa_set_code; Type: CONSTRAINT; Schema: global; Owner: -
 --
 
 ALTER TABLE ONLY global."201_fin_coa"
@@ -2940,7 +2907,7 @@ ALTER TABLE ONLY global."201_fin_coa"
 
 
 --
--- Name: 411_ref_amortization_rates uq_rate; Type: CONSTRAINT; Schema: global; Owner: postgres
+-- Name: 411_ref_amortization_rates uq_rate; Type: CONSTRAINT; Schema: global; Owner: -
 --
 
 ALTER TABLE ONLY global."411_ref_amortization_rates"
@@ -2948,819 +2915,840 @@ ALTER TABLE ONLY global."411_ref_amortization_rates"
 
 
 --
--- Name: audit_log_performed_idx; Type: INDEX; Schema: audit; Owner: postgres
+-- Name: audit_log_performed_idx; Type: INDEX; Schema: audit; Owner: -
 --
 
 CREATE INDEX audit_log_performed_idx ON audit.log USING btree (performed_by_id, performed_at);
 
 
 --
--- Name: audit_log_table_row_idx; Type: INDEX; Schema: audit; Owner: postgres
+-- Name: audit_log_table_row_idx; Type: INDEX; Schema: audit; Owner: -
 --
 
 CREATE INDEX audit_log_table_row_idx ON audit.log USING btree (table_name, row_id);
 
 
 --
--- Name: audit_log_timestamp_idx; Type: INDEX; Schema: audit; Owner: postgres
+-- Name: audit_log_timestamp_idx; Type: INDEX; Schema: audit; Owner: -
 --
 
 CREATE INDEX audit_log_timestamp_idx ON audit.log USING btree (performed_at);
 
 
 --
--- Name: gd_001_events_assertion_time_idx; Type: INDEX; Schema: global; Owner: postgres
+-- Name: gd_001_events_assertion_time_idx; Type: INDEX; Schema: global; Owner: -
 --
 
 CREATE INDEX gd_001_events_assertion_time_idx ON global."301_evt_events" USING btree (assertion_time);
 
 
 --
--- Name: gd_001_events_commit_id_idx; Type: INDEX; Schema: global; Owner: postgres
+-- Name: gd_001_events_commit_id_idx; Type: INDEX; Schema: global; Owner: -
 --
 
 CREATE INDEX gd_001_events_commit_id_idx ON global."301_evt_events" USING btree (commit_id);
 
 
 --
--- Name: gd_001_events_commit_replay_idx; Type: INDEX; Schema: global; Owner: postgres
+-- Name: gd_001_events_commit_replay_idx; Type: INDEX; Schema: global; Owner: -
 --
 
 CREATE INDEX gd_001_events_commit_replay_idx ON global."301_evt_events" USING btree (commit_id, replay_sequence);
 
 
 --
--- Name: gd_001_events_corrective_of_event_id_idx; Type: INDEX; Schema: global; Owner: postgres
+-- Name: gd_001_events_corrective_of_event_id_idx; Type: INDEX; Schema: global; Owner: -
 --
 
 CREATE INDEX gd_001_events_corrective_of_event_id_idx ON global."301_evt_events" USING btree (corrective_of_event_id) WHERE (corrective_of_event_id IS NOT NULL);
 
 
 --
--- Name: gd_001_events_entity_id_idx; Type: INDEX; Schema: global; Owner: postgres
+-- Name: gd_001_events_entity_id_idx; Type: INDEX; Schema: global; Owner: -
 --
 
 CREATE INDEX gd_001_events_entity_id_idx ON global."301_evt_events" USING btree (entity_id);
 
 
 --
--- Name: gd_001_events_entity_status_time_idx; Type: INDEX; Schema: global; Owner: postgres
+-- Name: gd_001_events_entity_status_time_idx; Type: INDEX; Schema: global; Owner: -
 --
 
 CREATE INDEX gd_001_events_entity_status_time_idx ON global."301_evt_events" USING btree (entity_id, event_status, valid_time);
 
 
 --
--- Name: gd_001_events_entity_time_committed_idx; Type: INDEX; Schema: global; Owner: postgres
+-- Name: gd_001_events_entity_time_committed_idx; Type: INDEX; Schema: global; Owner: -
 --
 
 CREATE INDEX gd_001_events_entity_time_committed_idx ON global."301_evt_events" USING btree (entity_id, valid_time) WHERE ((event_status)::text = 'committed'::text);
 
 
 --
--- Name: gd_001_events_event_status_idx; Type: INDEX; Schema: global; Owner: postgres
+-- Name: gd_001_events_event_status_idx; Type: INDEX; Schema: global; Owner: -
 --
 
 CREATE INDEX gd_001_events_event_status_idx ON global."301_evt_events" USING btree (event_status);
 
 
 --
--- Name: gd_001_events_event_type_idx; Type: INDEX; Schema: global; Owner: postgres
+-- Name: gd_001_events_event_type_idx; Type: INDEX; Schema: global; Owner: -
 --
 
 CREATE INDEX gd_001_events_event_type_idx ON global."301_evt_events" USING btree (event_type);
 
 
 --
--- Name: gd_001_events_replay_sequence_idx; Type: INDEX; Schema: global; Owner: postgres
+-- Name: gd_001_events_replay_sequence_idx; Type: INDEX; Schema: global; Owner: -
 --
 
 CREATE INDEX gd_001_events_replay_sequence_idx ON global."301_evt_events" USING btree (replay_sequence);
 
 
 --
--- Name: gd_001_events_valid_time_idx; Type: INDEX; Schema: global; Owner: postgres
+-- Name: gd_001_events_source_sha256_hidx; Type: INDEX; Schema: global; Owner: -
+--
+
+CREATE INDEX gd_001_events_source_sha256_hidx ON global."301_evt_events" USING hash (source_sha256);
+
+
+--
+-- Name: gd_001_events_valid_time_idx; Type: INDEX; Schema: global; Owner: -
 --
 
 CREATE INDEX gd_001_events_valid_time_idx ON global."301_evt_events" USING btree (valid_time);
 
 
 --
--- Name: gd_002_primitive_transitions_description_trgm_idx; Type: INDEX; Schema: global; Owner: postgres
+-- Name: gd_002_primitive_transitions_description_trgm_idx; Type: INDEX; Schema: global; Owner: -
 --
 
 CREATE INDEX gd_002_primitive_transitions_description_trgm_idx ON global."302_evt_primitive_transitions" USING gin (transition_description public.gin_trgm_ops) WHERE (transition_description IS NOT NULL);
 
 
 --
--- Name: gd_002_primitive_transitions_entity_idx; Type: INDEX; Schema: global; Owner: postgres
+-- Name: gd_002_primitive_transitions_entity_idx; Type: INDEX; Schema: global; Owner: -
 --
 
 CREATE INDEX gd_002_primitive_transitions_entity_idx ON global."302_evt_primitive_transitions" USING btree (entity_id);
 
 
 --
--- Name: gd_002_primitive_transitions_event_idx; Type: INDEX; Schema: global; Owner: postgres
+-- Name: gd_002_primitive_transitions_event_idx; Type: INDEX; Schema: global; Owner: -
 --
 
 CREATE INDEX gd_002_primitive_transitions_event_idx ON global."302_evt_primitive_transitions" USING btree (event_id);
 
 
 --
--- Name: gd_002_primitive_transitions_valid_time_idx; Type: INDEX; Schema: global; Owner: postgres
+-- Name: gd_002_primitive_transitions_valid_time_idx; Type: INDEX; Schema: global; Owner: -
 --
 
 CREATE INDEX gd_002_primitive_transitions_valid_time_idx ON global."302_evt_primitive_transitions" USING btree (valid_time);
 
 
 --
--- Name: gd_003_entities_country_code_idx; Type: INDEX; Schema: global; Owner: postgres
+-- Name: gd_003_entities_country_code_idx; Type: INDEX; Schema: global; Owner: -
 --
 
 CREATE INDEX gd_003_entities_country_code_idx ON global."001_core_entities" USING btree (country_code);
 
 
 --
--- Name: gd_003_entities_name_trgm_idx; Type: INDEX; Schema: global; Owner: postgres
+-- Name: gd_003_entities_name_trgm_idx; Type: INDEX; Schema: global; Owner: -
 --
 
 CREATE INDEX gd_003_entities_name_trgm_idx ON global."001_core_entities" USING gin (normalized_name public.gin_trgm_ops);
 
 
 --
--- Name: gd_003_entities_tax_id_idx; Type: INDEX; Schema: global; Owner: postgres
+-- Name: gd_003_entities_tax_id_idx; Type: INDEX; Schema: global; Owner: -
 --
 
 CREATE INDEX gd_003_entities_tax_id_idx ON global."001_core_entities" USING btree (tax_id);
 
 
 --
--- Name: gd_003_entities_vat_id_idx; Type: INDEX; Schema: global; Owner: postgres
+-- Name: gd_003_entities_vat_id_idx; Type: INDEX; Schema: global; Owner: -
 --
 
 CREATE INDEX gd_003_entities_vat_id_idx ON global."001_core_entities" USING btree (vat_id);
 
 
 --
--- Name: gd_004_exchange_rates_currency_pair_idx; Type: INDEX; Schema: global; Owner: postgres
+-- Name: gd_004_exchange_rates_currency_pair_idx; Type: INDEX; Schema: global; Owner: -
 --
 
 CREATE INDEX gd_004_exchange_rates_currency_pair_idx ON global."401_ref_exchange_rates" USING btree (base_currency, quote_currency);
 
 
 --
--- Name: gd_004_exchange_rates_rate_code_idx; Type: INDEX; Schema: global; Owner: postgres
+-- Name: gd_004_exchange_rates_rate_code_idx; Type: INDEX; Schema: global; Owner: -
 --
 
 CREATE INDEX gd_004_exchange_rates_rate_code_idx ON global."401_ref_exchange_rates" USING btree (rate_code);
 
 
 --
--- Name: gd_004_exchange_rates_timestamp_idx; Type: INDEX; Schema: global; Owner: postgres
+-- Name: gd_004_exchange_rates_timestamp_idx; Type: INDEX; Schema: global; Owner: -
 --
 
 CREATE INDEX gd_004_exchange_rates_timestamp_idx ON global."401_ref_exchange_rates" USING btree (rate_timestamp);
 
 
 --
--- Name: gd_005_commit_records_commit_status_idx; Type: INDEX; Schema: global; Owner: postgres
+-- Name: gd_005_commit_records_commit_status_idx; Type: INDEX; Schema: global; Owner: -
 --
 
 CREATE INDEX gd_005_commit_records_commit_status_idx ON global."104_gov_commits" USING btree (commit_status);
 
 
 --
--- Name: gd_005_commit_records_commit_timestamp_idx; Type: INDEX; Schema: global; Owner: postgres
+-- Name: gd_005_commit_records_commit_timestamp_idx; Type: INDEX; Schema: global; Owner: -
 --
 
 CREATE INDEX gd_005_commit_records_commit_timestamp_idx ON global."104_gov_commits" USING btree (commit_timestamp);
 
 
 --
--- Name: gd_005_commit_records_commit_type_idx; Type: INDEX; Schema: global; Owner: postgres
+-- Name: gd_005_commit_records_commit_type_idx; Type: INDEX; Schema: global; Owner: -
 --
 
 CREATE INDEX gd_005_commit_records_commit_type_idx ON global."104_gov_commits" USING btree (commit_type);
 
 
 --
--- Name: gd_005_commit_records_committing_authority_id_idx; Type: INDEX; Schema: global; Owner: postgres
+-- Name: gd_005_commit_records_committing_authority_id_idx; Type: INDEX; Schema: global; Owner: -
 --
 
 CREATE INDEX gd_005_commit_records_committing_authority_id_idx ON global."104_gov_commits" USING btree (committing_authority_id);
 
 
 --
--- Name: gd_005_ruleset_lines_entity_1_id_idx; Type: INDEX; Schema: global; Owner: postgres
+-- Name: gd_005_ruleset_lines_entity_1_id_idx; Type: INDEX; Schema: global; Owner: -
 --
 
 CREATE INDEX gd_005_ruleset_lines_entity_1_id_idx ON global."203_fin_ruleset_lines" USING btree (entity_1_id) WHERE (entity_1_id IS NOT NULL);
 
 
 --
--- Name: gd_005_ruleset_lines_entity_2_id_idx; Type: INDEX; Schema: global; Owner: postgres
+-- Name: gd_005_ruleset_lines_entity_2_id_idx; Type: INDEX; Schema: global; Owner: -
 --
 
 CREATE INDEX gd_005_ruleset_lines_entity_2_id_idx ON global."203_fin_ruleset_lines" USING btree (entity_2_id) WHERE (entity_2_id IS NOT NULL);
 
 
 --
--- Name: gd_005_ruleset_lines_ruleset_validity_idx; Type: INDEX; Schema: global; Owner: postgres
+-- Name: gd_005_ruleset_lines_ruleset_validity_idx; Type: INDEX; Schema: global; Owner: -
 --
 
 CREATE INDEX gd_005_ruleset_lines_ruleset_validity_idx ON global."203_fin_ruleset_lines" USING btree (ruleset_id, valid_from, valid_to);
 
 
 --
--- Name: gd_006_alloc_entity_idx; Type: INDEX; Schema: global; Owner: postgres
+-- Name: gd_006_alloc_entity_idx; Type: INDEX; Schema: global; Owner: -
 --
 
 CREATE INDEX gd_006_alloc_entity_idx ON global."206_fin_allocation_rules" USING btree (entity_id) WHERE (entity_id IS NOT NULL);
 
 
 --
--- Name: gd_006_alloc_line_idx; Type: INDEX; Schema: global; Owner: postgres
+-- Name: gd_006_alloc_line_idx; Type: INDEX; Schema: global; Owner: -
 --
 
 CREATE INDEX gd_006_alloc_line_idx ON global."206_fin_allocation_rules" USING btree (line_id);
 
 
 --
--- Name: gd_006_alloc_project_idx; Type: INDEX; Schema: global; Owner: postgres
+-- Name: gd_006_alloc_project_idx; Type: INDEX; Schema: global; Owner: -
 --
 
 CREATE INDEX gd_006_alloc_project_idx ON global."206_fin_allocation_rules" USING btree (project_id) WHERE (project_id IS NOT NULL);
 
 
 --
--- Name: gd_006_alloc_ruleset_idx; Type: INDEX; Schema: global; Owner: postgres
+-- Name: gd_006_alloc_ruleset_idx; Type: INDEX; Schema: global; Owner: -
 --
 
 CREATE INDEX gd_006_alloc_ruleset_idx ON global."206_fin_allocation_rules" USING btree (ruleset_id);
 
 
 --
--- Name: gd_006_status_registry_status_type_idx; Type: INDEX; Schema: global; Owner: postgres
+-- Name: gd_006_status_registry_status_type_idx; Type: INDEX; Schema: global; Owner: -
 --
 
 CREATE INDEX gd_006_status_registry_status_type_idx ON global."407_ref_statuses" USING btree (status_type);
 
 
 --
--- Name: gd_007_people_country_code_idx; Type: INDEX; Schema: global; Owner: postgres
+-- Name: gd_007_people_country_code_idx; Type: INDEX; Schema: global; Owner: -
 --
 
 CREATE INDEX gd_007_people_country_code_idx ON global."002_core_people" USING btree (country_code);
 
 
 --
--- Name: gd_007_people_last_name_idx; Type: INDEX; Schema: global; Owner: postgres
+-- Name: gd_007_people_last_name_idx; Type: INDEX; Schema: global; Owner: -
 --
 
 CREATE INDEX gd_007_people_last_name_idx ON global."002_core_people" USING btree (last_name);
 
 
 --
--- Name: gd_007_people_tax_id_idx; Type: INDEX; Schema: global; Owner: postgres
+-- Name: gd_007_people_tax_id_idx; Type: INDEX; Schema: global; Owner: -
 --
 
 CREATE INDEX gd_007_people_tax_id_idx ON global."002_core_people" USING btree (tax_id);
 
 
 --
--- Name: gd_008_governance_identities_created_by_idx; Type: INDEX; Schema: global; Owner: postgres
+-- Name: gd_008_governance_identities_created_by_idx; Type: INDEX; Schema: global; Owner: -
 --
 
 CREATE INDEX gd_008_governance_identities_created_by_idx ON global."101_gov_identities" USING btree (created_by_identity_id) WHERE (created_by_identity_id IS NOT NULL);
 
 
 --
--- Name: gd_008_governance_identities_validity_idx; Type: INDEX; Schema: global; Owner: postgres
+-- Name: gd_008_governance_identities_validity_idx; Type: INDEX; Schema: global; Owner: -
 --
 
 CREATE INDEX gd_008_governance_identities_validity_idx ON global."101_gov_identities" USING btree (valid_from, valid_to);
 
 
 --
--- Name: gd_009_ruleset_lines_ruleset_id_idx; Type: INDEX; Schema: global; Owner: postgres
+-- Name: gd_009_ruleset_lines_ruleset_id_idx; Type: INDEX; Schema: global; Owner: -
 --
 
 CREATE INDEX gd_009_ruleset_lines_ruleset_id_idx ON global."203_fin_ruleset_lines" USING btree (ruleset_id);
 
 
 --
--- Name: gd_009_ruleset_lines_validity_idx; Type: INDEX; Schema: global; Owner: postgres
+-- Name: gd_009_ruleset_lines_validity_idx; Type: INDEX; Schema: global; Owner: -
 --
 
 CREATE INDEX gd_009_ruleset_lines_validity_idx ON global."203_fin_ruleset_lines" USING btree (valid_from, valid_to);
 
 
 --
--- Name: gd_011_holidays_country_idx; Type: INDEX; Schema: global; Owner: postgres
+-- Name: gd_011_holidays_country_idx; Type: INDEX; Schema: global; Owner: -
 --
 
 CREATE INDEX gd_011_holidays_country_idx ON global."410_cal_holidays" USING btree (country_code);
 
 
 --
--- Name: gd_011_holidays_date_idx; Type: INDEX; Schema: global; Owner: postgres
+-- Name: gd_011_holidays_date_idx; Type: INDEX; Schema: global; Owner: -
 --
 
 CREATE INDEX gd_011_holidays_date_idx ON global."410_cal_holidays" USING btree (holiday_date);
 
 
 --
--- Name: gd_011_holidays_type_idx; Type: INDEX; Schema: global; Owner: postgres
+-- Name: gd_011_holidays_type_idx; Type: INDEX; Schema: global; Owner: -
 --
 
 CREATE INDEX gd_011_holidays_type_idx ON global."410_cal_holidays" USING btree (holiday_type);
 
 
 --
--- Name: gd_012_currency_registry_alpha2_idx; Type: INDEX; Schema: global; Owner: postgres
+-- Name: gd_012_currency_registry_alpha2_idx; Type: INDEX; Schema: global; Owner: -
 --
 
 CREATE INDEX gd_012_currency_registry_alpha2_idx ON global."403_ref_currencies" USING btree (iso_alpha_2);
 
 
 --
--- Name: gd_012_currency_registry_alpha3_idx; Type: INDEX; Schema: global; Owner: postgres
+-- Name: gd_012_currency_registry_alpha3_idx; Type: INDEX; Schema: global; Owner: -
 --
 
 CREATE INDEX gd_012_currency_registry_alpha3_idx ON global."403_ref_currencies" USING btree (iso_alpha_3);
 
 
 --
--- Name: gd_013_governance_identities_identity_status_idx; Type: INDEX; Schema: global; Owner: postgres
+-- Name: gd_013_governance_identities_identity_status_idx; Type: INDEX; Schema: global; Owner: -
 --
 
 CREATE INDEX gd_013_governance_identities_identity_status_idx ON global."101_gov_identities" USING btree (identity_status);
 
 
 --
--- Name: gd_013_governance_identities_identity_type_idx; Type: INDEX; Schema: global; Owner: postgres
+-- Name: gd_013_governance_identities_identity_type_idx; Type: INDEX; Schema: global; Owner: -
 --
 
 CREATE INDEX gd_013_governance_identities_identity_type_idx ON global."101_gov_identities" USING btree (identity_type);
 
 
 --
--- Name: gd_013_governance_identities_valid_from_idx; Type: INDEX; Schema: global; Owner: postgres
+-- Name: gd_013_governance_identities_valid_from_idx; Type: INDEX; Schema: global; Owner: -
 --
 
 CREATE INDEX gd_013_governance_identities_valid_from_idx ON global."101_gov_identities" USING btree (valid_from);
 
 
 --
--- Name: gd_013_governance_identities_valid_to_idx; Type: INDEX; Schema: global; Owner: postgres
+-- Name: gd_013_governance_identities_valid_to_idx; Type: INDEX; Schema: global; Owner: -
 --
 
 CREATE INDEX gd_013_governance_identities_valid_to_idx ON global."101_gov_identities" USING btree (valid_to);
 
 
 --
--- Name: gd_015_exchange_rates_pair_time_code_idx; Type: INDEX; Schema: global; Owner: postgres
+-- Name: gd_015_exchange_rates_code_pair_time_idx; Type: INDEX; Schema: global; Owner: -
+--
+
+CREATE INDEX gd_015_exchange_rates_code_pair_time_idx ON global."401_ref_exchange_rates" USING btree (rate_code, base_currency, quote_currency, rate_timestamp DESC);
+
+
+--
+-- Name: gd_015_exchange_rates_pair_time_code_idx; Type: INDEX; Schema: global; Owner: -
 --
 
 CREATE INDEX gd_015_exchange_rates_pair_time_code_idx ON global."401_ref_exchange_rates" USING btree (base_currency, quote_currency, rate_timestamp, rate_code);
 
 
 --
--- Name: gd_016_coa_account_name_idx; Type: INDEX; Schema: global; Owner: postgres
+-- Name: gd_016_coa_account_name_idx; Type: INDEX; Schema: global; Owner: -
 --
 
 CREATE INDEX gd_016_coa_account_name_idx ON global."201_fin_coa" USING btree (account_name) WHERE (account_name IS NOT NULL);
 
 
 --
--- Name: gd_016_coa_account_type_idx; Type: INDEX; Schema: global; Owner: postgres
+-- Name: gd_016_coa_account_type_idx; Type: INDEX; Schema: global; Owner: -
 --
 
 CREATE INDEX gd_016_coa_account_type_idx ON global."201_fin_coa" USING btree (account_type) WHERE (account_type IS NOT NULL);
 
 
 --
--- Name: gd_017_naming_conventions_language_idx; Type: INDEX; Schema: global; Owner: postgres
+-- Name: gd_017_naming_conventions_language_idx; Type: INDEX; Schema: global; Owner: -
 --
 
 CREATE INDEX gd_017_naming_conventions_language_idx ON global."405_ref_names" USING btree (translation_language);
 
 
 --
--- Name: gd_017_naming_conventions_object_idx; Type: INDEX; Schema: global; Owner: postgres
+-- Name: gd_017_naming_conventions_object_idx; Type: INDEX; Schema: global; Owner: -
 --
 
 CREATE INDEX gd_017_naming_conventions_object_idx ON global."405_ref_names" USING btree (object_type, object_ref);
 
 
 --
--- Name: gd_020_scenarios_base_date_idx; Type: INDEX; Schema: global; Owner: postgres
+-- Name: gd_020_scenarios_base_date_idx; Type: INDEX; Schema: global; Owner: -
 --
 
 CREATE INDEX gd_020_scenarios_base_date_idx ON global."602_scen_scenarios" USING btree (base_date);
 
 
 --
--- Name: gd_020_scenarios_status_idx; Type: INDEX; Schema: global; Owner: postgres
+-- Name: gd_020_scenarios_status_idx; Type: INDEX; Schema: global; Owner: -
 --
 
 CREATE INDEX gd_020_scenarios_status_idx ON global."602_scen_scenarios" USING btree (scenario_status);
 
 
 --
--- Name: gd_020_scenarios_type_idx; Type: INDEX; Schema: global; Owner: postgres
+-- Name: gd_020_scenarios_type_idx; Type: INDEX; Schema: global; Owner: -
 --
 
 CREATE INDEX gd_020_scenarios_type_idx ON global."602_scen_scenarios" USING btree (scenario_type);
 
 
 --
--- Name: gd_021_proposals_entity_id_idx; Type: INDEX; Schema: global; Owner: postgres
+-- Name: gd_021_proposals_entity_id_idx; Type: INDEX; Schema: global; Owner: -
 --
 
 CREATE INDEX gd_021_proposals_entity_id_idx ON global."102_gov_proposals" USING btree (entity_id);
 
 
 --
--- Name: gd_021_proposals_payload_gin_idx; Type: INDEX; Schema: global; Owner: postgres
+-- Name: gd_021_proposals_payload_gin_idx; Type: INDEX; Schema: global; Owner: -
 --
 
 CREATE INDEX gd_021_proposals_payload_gin_idx ON global."102_gov_proposals" USING gin (proposal_payload);
 
 
 --
--- Name: gd_021_proposals_scenario_id_idx; Type: INDEX; Schema: global; Owner: postgres
+-- Name: gd_021_proposals_scenario_id_idx; Type: INDEX; Schema: global; Owner: -
 --
 
 CREATE INDEX gd_021_proposals_scenario_id_idx ON global."102_gov_proposals" USING btree (scenario_id);
 
 
 --
--- Name: gd_021_proposals_status_idx; Type: INDEX; Schema: global; Owner: postgres
+-- Name: gd_021_proposals_source_sha256_hidx; Type: INDEX; Schema: global; Owner: -
+--
+
+CREATE INDEX gd_021_proposals_source_sha256_hidx ON global."102_gov_proposals" USING hash (source_sha256);
+
+
+--
+-- Name: gd_021_proposals_status_idx; Type: INDEX; Schema: global; Owner: -
 --
 
 CREATE INDEX gd_021_proposals_status_idx ON global."102_gov_proposals" USING btree (proposal_status);
 
 
 --
--- Name: gd_021_proposals_type_status_idx; Type: INDEX; Schema: global; Owner: postgres
+-- Name: gd_021_proposals_type_status_idx; Type: INDEX; Schema: global; Owner: -
 --
 
 CREATE INDEX gd_021_proposals_type_status_idx ON global."102_gov_proposals" USING btree (proposal_type, proposal_status);
 
 
 --
--- Name: gd_022_delegations_delegatee_active_idx; Type: INDEX; Schema: global; Owner: postgres
+-- Name: gd_022_delegations_delegatee_active_idx; Type: INDEX; Schema: global; Owner: -
 --
 
 CREATE INDEX gd_022_delegations_delegatee_active_idx ON global."103_gov_delegations" USING btree (delegatee_id, delegation_scope, valid_from, valid_to) WHERE (revoked_at IS NULL);
 
 
 --
--- Name: gd_022_delegations_delegator_idx; Type: INDEX; Schema: global; Owner: postgres
+-- Name: gd_022_delegations_delegator_idx; Type: INDEX; Schema: global; Owner: -
 --
 
 CREATE INDEX gd_022_delegations_delegator_idx ON global."103_gov_delegations" USING btree (delegator_id);
 
 
 --
--- Name: gd_022_delegations_entity_idx; Type: INDEX; Schema: global; Owner: postgres
+-- Name: gd_022_delegations_entity_idx; Type: INDEX; Schema: global; Owner: -
 --
 
 CREATE INDEX gd_022_delegations_entity_idx ON global."103_gov_delegations" USING btree (entity_id) WHERE (entity_id IS NOT NULL);
 
 
 --
--- Name: gd_022_delegations_temporal_idx; Type: INDEX; Schema: global; Owner: postgres
+-- Name: gd_022_delegations_temporal_idx; Type: INDEX; Schema: global; Owner: -
 --
 
 CREATE INDEX gd_022_delegations_temporal_idx ON global."103_gov_delegations" USING btree (valid_from, valid_to);
 
 
 --
--- Name: gd_024_lat_category_idx; Type: INDEX; Schema: global; Owner: postgres
+-- Name: gd_024_lat_category_idx; Type: INDEX; Schema: global; Owner: -
 --
 
 CREATE INDEX gd_024_lat_category_idx ON global."410_ref_arrangement_types" USING btree (arrangement_category);
 
 
 --
--- Name: gd_024_lat_jurisdiction_idx; Type: INDEX; Schema: global; Owner: postgres
+-- Name: gd_024_lat_jurisdiction_idx; Type: INDEX; Schema: global; Owner: -
 --
 
 CREATE INDEX gd_024_lat_jurisdiction_idx ON global."410_ref_arrangement_types" USING btree (jurisdiction_code) WHERE (jurisdiction_code IS NOT NULL);
 
 
 --
--- Name: gd_025_projects_owner_idx; Type: INDEX; Schema: global; Owner: postgres
+-- Name: gd_025_projects_owner_idx; Type: INDEX; Schema: global; Owner: -
 --
 
 CREATE INDEX gd_025_projects_owner_idx ON global."003_core_projects" USING btree (project_owner_arrangement_id) WHERE (project_owner_arrangement_id IS NOT NULL);
 
 
 --
--- Name: gd_025_projects_validity_idx; Type: INDEX; Schema: global; Owner: postgres
+-- Name: gd_025_projects_validity_idx; Type: INDEX; Schema: global; Owner: -
 --
 
 CREATE INDEX gd_025_projects_validity_idx ON global."003_core_projects" USING btree (valid_from, valid_to);
 
 
 --
--- Name: gd_026_tm_entity_idx; Type: INDEX; Schema: global; Owner: postgres
+-- Name: gd_026_tm_entity_idx; Type: INDEX; Schema: global; Owner: -
 --
 
 CREATE INDEX gd_026_tm_entity_idx ON global."501_hr_arrangements" USING btree (entity_id) WHERE (entity_id IS NOT NULL);
 
 
 --
--- Name: gd_026_tm_person_idx; Type: INDEX; Schema: global; Owner: postgres
+-- Name: gd_026_tm_person_idx; Type: INDEX; Schema: global; Owner: -
 --
 
 CREATE INDEX gd_026_tm_person_idx ON global."501_hr_arrangements" USING btree (person_id);
 
 
 --
--- Name: gd_026_tm_position_idx; Type: INDEX; Schema: global; Owner: postgres
+-- Name: gd_026_tm_position_idx; Type: INDEX; Schema: global; Owner: -
 --
 
 CREATE INDEX gd_026_tm_position_idx ON global."501_hr_arrangements" USING btree (position_id) WHERE (position_id IS NOT NULL);
 
 
 --
--- Name: gd_026_tm_project_idx; Type: INDEX; Schema: global; Owner: postgres
+-- Name: gd_026_tm_project_idx; Type: INDEX; Schema: global; Owner: -
 --
 
 CREATE INDEX gd_026_tm_project_idx ON global."501_hr_arrangements" USING btree (project_id) WHERE (project_id IS NOT NULL);
 
 
 --
--- Name: gd_026_tm_validity_idx; Type: INDEX; Schema: global; Owner: postgres
+-- Name: gd_026_tm_validity_idx; Type: INDEX; Schema: global; Owner: -
 --
 
 CREATE INDEX gd_026_tm_validity_idx ON global."501_hr_arrangements" USING btree (valid_from, valid_to);
 
 
 --
--- Name: gd_027_positions_class_idx; Type: INDEX; Schema: global; Owner: postgres
+-- Name: gd_027_positions_class_idx; Type: INDEX; Schema: global; Owner: -
 --
 
 CREATE INDEX gd_027_positions_class_idx ON global."502_hr_positions" USING btree (position_class);
 
 
 --
--- Name: gd_027_positions_entity_id_idx; Type: INDEX; Schema: global; Owner: postgres
+-- Name: gd_027_positions_entity_id_idx; Type: INDEX; Schema: global; Owner: -
 --
 
 CREATE INDEX gd_027_positions_entity_id_idx ON global."502_hr_positions" USING btree (entity_id) WHERE (entity_id IS NOT NULL);
 
 
 --
--- Name: gd_027_positions_name_entity_uq; Type: INDEX; Schema: global; Owner: postgres
+-- Name: gd_027_positions_name_entity_uq; Type: INDEX; Schema: global; Owner: -
 --
 
 CREATE UNIQUE INDEX gd_027_positions_name_entity_uq ON global."502_hr_positions" USING btree (position_name, position_class, entity_id) WHERE ((entity_id IS NOT NULL) AND (project_id IS NULL));
 
 
 --
--- Name: gd_027_positions_name_project_uq; Type: INDEX; Schema: global; Owner: postgres
+-- Name: gd_027_positions_name_project_uq; Type: INDEX; Schema: global; Owner: -
 --
 
 CREATE UNIQUE INDEX gd_027_positions_name_project_uq ON global."502_hr_positions" USING btree (position_name, position_class, project_id) WHERE (project_id IS NOT NULL);
 
 
 --
--- Name: gd_027_positions_name_universal_uq; Type: INDEX; Schema: global; Owner: postgres
+-- Name: gd_027_positions_name_universal_uq; Type: INDEX; Schema: global; Owner: -
 --
 
 CREATE UNIQUE INDEX gd_027_positions_name_universal_uq ON global."502_hr_positions" USING btree (position_name, position_class) WHERE ((project_id IS NULL) AND (entity_id IS NULL));
 
 
 --
--- Name: gd_027_positions_project_id_idx; Type: INDEX; Schema: global; Owner: postgres
+-- Name: gd_027_positions_project_id_idx; Type: INDEX; Schema: global; Owner: -
 --
 
 CREATE INDEX gd_027_positions_project_id_idx ON global."502_hr_positions" USING btree (project_id) WHERE (project_id IS NOT NULL);
 
 
 --
--- Name: gd_027_positions_superior_idx; Type: INDEX; Schema: global; Owner: postgres
+-- Name: gd_027_positions_superior_idx; Type: INDEX; Schema: global; Owner: -
 --
 
 CREATE INDEX gd_027_positions_superior_idx ON global."502_hr_positions" USING btree (position_superior_id) WHERE (position_superior_id IS NOT NULL);
 
 
 --
--- Name: gd_027_positions_validity_idx; Type: INDEX; Schema: global; Owner: postgres
+-- Name: gd_027_positions_validity_idx; Type: INDEX; Schema: global; Owner: -
 --
 
 CREATE INDEX gd_027_positions_validity_idx ON global."502_hr_positions" USING btree (valid_from, valid_to);
 
 
 --
--- Name: idx_shareholdings_entity; Type: INDEX; Schema: global; Owner: postgres
+-- Name: idx_shareholdings_entity; Type: INDEX; Schema: global; Owner: -
 --
 
 CREATE INDEX idx_shareholdings_entity ON global."105_gov_shareholdings" USING btree (entity_id, valid_from);
 
 
 --
--- Name: idx_shareholdings_identity; Type: INDEX; Schema: global; Owner: postgres
+-- Name: idx_shareholdings_identity; Type: INDEX; Schema: global; Owner: -
 --
 
 CREATE INDEX idx_shareholdings_identity ON global."105_gov_shareholdings" USING btree (governance_identity_id);
 
 
 --
--- Name: 001_core_entities trg_audit; Type: TRIGGER; Schema: global; Owner: postgres
+-- Name: 001_core_entities trg_audit; Type: TRIGGER; Schema: global; Owner: -
 --
 
 CREATE TRIGGER trg_audit AFTER INSERT OR DELETE OR UPDATE ON global."001_core_entities" FOR EACH ROW EXECUTE FUNCTION audit.fn_log_mutation('entity_id');
 
 
 --
--- Name: 002_core_people trg_audit; Type: TRIGGER; Schema: global; Owner: postgres
+-- Name: 002_core_people trg_audit; Type: TRIGGER; Schema: global; Owner: -
 --
 
 CREATE TRIGGER trg_audit AFTER INSERT OR DELETE OR UPDATE ON global."002_core_people" FOR EACH ROW EXECUTE FUNCTION audit.fn_log_mutation('person_id');
 
 
 --
--- Name: 003_core_projects trg_audit; Type: TRIGGER; Schema: global; Owner: postgres
+-- Name: 003_core_projects trg_audit; Type: TRIGGER; Schema: global; Owner: -
 --
 
 CREATE TRIGGER trg_audit AFTER INSERT OR DELETE OR UPDATE ON global."003_core_projects" FOR EACH ROW EXECUTE FUNCTION audit.fn_log_mutation('project_id');
 
 
 --
--- Name: 101_gov_identities trg_audit; Type: TRIGGER; Schema: global; Owner: postgres
+-- Name: 101_gov_identities trg_audit; Type: TRIGGER; Schema: global; Owner: -
 --
 
 CREATE TRIGGER trg_audit AFTER INSERT OR DELETE OR UPDATE ON global."101_gov_identities" FOR EACH ROW EXECUTE FUNCTION audit.fn_log_mutation('governance_identity_id');
 
 
 --
--- Name: 102_gov_proposals trg_audit; Type: TRIGGER; Schema: global; Owner: postgres
+-- Name: 102_gov_proposals trg_audit; Type: TRIGGER; Schema: global; Owner: -
 --
 
 CREATE TRIGGER trg_audit AFTER INSERT OR DELETE OR UPDATE ON global."102_gov_proposals" FOR EACH ROW EXECUTE FUNCTION audit.fn_log_mutation('proposal_id');
 
 
 --
--- Name: 103_gov_delegations trg_audit; Type: TRIGGER; Schema: global; Owner: postgres
+-- Name: 103_gov_delegations trg_audit; Type: TRIGGER; Schema: global; Owner: -
 --
 
 CREATE TRIGGER trg_audit AFTER INSERT OR DELETE OR UPDATE ON global."103_gov_delegations" FOR EACH ROW EXECUTE FUNCTION audit.fn_log_mutation('delegation_id');
 
 
 --
--- Name: 104_gov_commits trg_audit; Type: TRIGGER; Schema: global; Owner: postgres
+-- Name: 104_gov_commits trg_audit; Type: TRIGGER; Schema: global; Owner: -
 --
 
 CREATE TRIGGER trg_audit AFTER INSERT OR DELETE OR UPDATE ON global."104_gov_commits" FOR EACH ROW EXECUTE FUNCTION audit.fn_log_mutation('commit_id');
 
 
 --
--- Name: 105_gov_shareholdings trg_audit; Type: TRIGGER; Schema: global; Owner: postgres
+-- Name: 105_gov_shareholdings trg_audit; Type: TRIGGER; Schema: global; Owner: -
 --
 
 CREATE TRIGGER trg_audit AFTER INSERT OR DELETE OR UPDATE ON global."105_gov_shareholdings" FOR EACH ROW EXECUTE FUNCTION audit.fn_log_mutation('shareholding_id');
 
 
 --
--- Name: 201_fin_coa trg_audit; Type: TRIGGER; Schema: global; Owner: postgres
+-- Name: 201_fin_coa trg_audit; Type: TRIGGER; Schema: global; Owner: -
 --
 
 CREATE TRIGGER trg_audit AFTER INSERT OR DELETE OR UPDATE ON global."201_fin_coa" FOR EACH ROW EXECUTE FUNCTION audit.fn_log_mutation('account_code');
 
 
 --
--- Name: 202_fin_rulesets trg_audit; Type: TRIGGER; Schema: global; Owner: postgres
+-- Name: 202_fin_rulesets trg_audit; Type: TRIGGER; Schema: global; Owner: -
 --
 
 CREATE TRIGGER trg_audit AFTER INSERT OR DELETE OR UPDATE ON global."202_fin_rulesets" FOR EACH ROW EXECUTE FUNCTION audit.fn_log_mutation('ruleset_id');
 
 
 --
--- Name: 203_fin_ruleset_lines trg_audit; Type: TRIGGER; Schema: global; Owner: postgres
+-- Name: 203_fin_ruleset_lines trg_audit; Type: TRIGGER; Schema: global; Owner: -
 --
 
 CREATE TRIGGER trg_audit AFTER INSERT OR DELETE OR UPDATE ON global."203_fin_ruleset_lines" FOR EACH ROW EXECUTE FUNCTION audit.fn_log_mutation('line_id');
 
 
 --
--- Name: 302_evt_primitive_transitions trg_audit; Type: TRIGGER; Schema: global; Owner: postgres
+-- Name: 302_evt_primitive_transitions trg_audit; Type: TRIGGER; Schema: global; Owner: -
 --
 
 CREATE TRIGGER trg_audit AFTER INSERT OR DELETE OR UPDATE ON global."302_evt_primitive_transitions" FOR EACH ROW EXECUTE FUNCTION audit.fn_log_mutation('primitive_transition_id');
 
 
 --
--- Name: 401_ref_exchange_rates trg_audit; Type: TRIGGER; Schema: global; Owner: postgres
+-- Name: 401_ref_exchange_rates trg_audit; Type: TRIGGER; Schema: global; Owner: -
 --
 
 CREATE TRIGGER trg_audit AFTER INSERT OR DELETE OR UPDATE ON global."401_ref_exchange_rates" FOR EACH ROW EXECUTE FUNCTION audit.fn_log_mutation('rate_id');
 
 
 --
--- Name: 402_ref_inflation_rates trg_audit; Type: TRIGGER; Schema: global; Owner: postgres
+-- Name: 402_ref_inflation_rates trg_audit; Type: TRIGGER; Schema: global; Owner: -
 --
 
 CREATE TRIGGER trg_audit AFTER INSERT OR DELETE OR UPDATE ON global."402_ref_inflation_rates" FOR EACH ROW EXECUTE FUNCTION audit.fn_log_mutation('inflation_rate_id');
 
 
 --
--- Name: 403_ref_currencies trg_audit; Type: TRIGGER; Schema: global; Owner: postgres
+-- Name: 403_ref_currencies trg_audit; Type: TRIGGER; Schema: global; Owner: -
 --
 
 CREATE TRIGGER trg_audit AFTER INSERT OR DELETE OR UPDATE ON global."403_ref_currencies" FOR EACH ROW EXECUTE FUNCTION audit.fn_log_mutation('currency_id');
 
 
 --
--- Name: 404_ref_rate_sources trg_audit; Type: TRIGGER; Schema: global; Owner: postgres
+-- Name: 404_ref_rate_sources trg_audit; Type: TRIGGER; Schema: global; Owner: -
 --
 
 CREATE TRIGGER trg_audit AFTER INSERT OR DELETE OR UPDATE ON global."404_ref_rate_sources" FOR EACH ROW EXECUTE FUNCTION audit.fn_log_mutation('rate_code');
 
 
 --
--- Name: 405_ref_names trg_audit; Type: TRIGGER; Schema: global; Owner: postgres
+-- Name: 405_ref_names trg_audit; Type: TRIGGER; Schema: global; Owner: -
 --
 
 CREATE TRIGGER trg_audit AFTER INSERT OR DELETE OR UPDATE ON global."405_ref_names" FOR EACH ROW EXECUTE FUNCTION audit.fn_log_mutation('naming_id');
 
 
 --
--- Name: 406_ref_pt_types trg_audit; Type: TRIGGER; Schema: global; Owner: postgres
+-- Name: 406_ref_pt_types trg_audit; Type: TRIGGER; Schema: global; Owner: -
 --
 
 CREATE TRIGGER trg_audit AFTER INSERT OR DELETE OR UPDATE ON global."406_ref_pt_types" FOR EACH ROW EXECUTE FUNCTION audit.fn_log_mutation('pt_type_code');
 
 
 --
--- Name: 407_ref_statuses trg_audit; Type: TRIGGER; Schema: global; Owner: postgres
+-- Name: 407_ref_statuses trg_audit; Type: TRIGGER; Schema: global; Owner: -
 --
 
 CREATE TRIGGER trg_audit AFTER INSERT OR DELETE OR UPDATE ON global."407_ref_statuses" FOR EACH ROW EXECUTE FUNCTION audit.fn_log_mutation('status_code');
 
 
 --
--- Name: 408_ref_event_types trg_audit; Type: TRIGGER; Schema: global; Owner: postgres
+-- Name: 408_ref_event_types trg_audit; Type: TRIGGER; Schema: global; Owner: -
 --
 
 CREATE TRIGGER trg_audit AFTER INSERT OR DELETE OR UPDATE ON global."408_ref_event_types" FOR EACH ROW EXECUTE FUNCTION audit.fn_log_mutation('event_type_code');
 
 
 --
--- Name: 409_ref_coa_account_types trg_audit; Type: TRIGGER; Schema: global; Owner: postgres
+-- Name: 409_ref_coa_account_types trg_audit; Type: TRIGGER; Schema: global; Owner: -
 --
 
 CREATE TRIGGER trg_audit AFTER INSERT OR DELETE OR UPDATE ON global."409_ref_coa_account_types" FOR EACH ROW EXECUTE FUNCTION audit.fn_log_mutation('account_type_code');
 
 
 --
--- Name: 410_cal_holidays trg_audit; Type: TRIGGER; Schema: global; Owner: postgres
+-- Name: 410_cal_holidays trg_audit; Type: TRIGGER; Schema: global; Owner: -
 --
 
 CREATE TRIGGER trg_audit AFTER INSERT OR DELETE OR UPDATE ON global."410_cal_holidays" FOR EACH ROW EXECUTE FUNCTION audit.fn_log_mutation('holiday_id');
 
 
 --
--- Name: 410_ref_arrangement_types trg_audit; Type: TRIGGER; Schema: global; Owner: postgres
+-- Name: 410_ref_arrangement_types trg_audit; Type: TRIGGER; Schema: global; Owner: -
 --
 
 CREATE TRIGGER trg_audit AFTER INSERT OR DELETE OR UPDATE ON global."410_ref_arrangement_types" FOR EACH ROW EXECUTE FUNCTION audit.fn_log_mutation('arrangement_type_code');
 
 
 --
--- Name: 501_hr_arrangements trg_audit; Type: TRIGGER; Schema: global; Owner: postgres
+-- Name: 501_hr_arrangements trg_audit; Type: TRIGGER; Schema: global; Owner: -
 --
 
 CREATE TRIGGER trg_audit AFTER INSERT OR DELETE OR UPDATE ON global."501_hr_arrangements" FOR EACH ROW EXECUTE FUNCTION audit.fn_log_mutation('arrangement_id');
 
 
 --
--- Name: 502_hr_positions trg_audit; Type: TRIGGER; Schema: global; Owner: postgres
+-- Name: 502_hr_positions trg_audit; Type: TRIGGER; Schema: global; Owner: -
 --
 
 CREATE TRIGGER trg_audit AFTER INSERT OR DELETE OR UPDATE ON global."502_hr_positions" FOR EACH ROW EXECUTE FUNCTION audit.fn_log_mutation('position_id');
 
 
 --
--- Name: 602_scen_scenarios trg_audit; Type: TRIGGER; Schema: global; Owner: postgres
+-- Name: 602_scen_scenarios trg_audit; Type: TRIGGER; Schema: global; Owner: -
 --
 
 CREATE TRIGGER trg_audit AFTER INSERT OR DELETE OR UPDATE ON global."602_scen_scenarios" FOR EACH ROW EXECUTE FUNCTION audit.fn_log_mutation('scenario_id');
 
 
 --
--- Name: 301_evt_events trg_generate_primitives; Type: TRIGGER; Schema: global; Owner: postgres
+-- Name: 301_evt_events trg_generate_primitives; Type: TRIGGER; Schema: global; Owner: -
 --
 
 CREATE TRIGGER trg_generate_primitives AFTER INSERT OR UPDATE OF event_status ON global."301_evt_events" FOR EACH ROW EXECUTE FUNCTION global.fn_generate_primitives();
 
 
 --
--- Name: 105_gov_shareholdings 105_gov_shareholdings_entity_id_fkey; Type: FK CONSTRAINT; Schema: global; Owner: postgres
+-- Name: 105_gov_shareholdings 105_gov_shareholdings_entity_id_fkey; Type: FK CONSTRAINT; Schema: global; Owner: -
 --
 
 ALTER TABLE ONLY global."105_gov_shareholdings"
@@ -3768,7 +3756,7 @@ ALTER TABLE ONLY global."105_gov_shareholdings"
 
 
 --
--- Name: 105_gov_shareholdings 105_gov_shareholdings_governance_identity_id_fkey; Type: FK CONSTRAINT; Schema: global; Owner: postgres
+-- Name: 105_gov_shareholdings 105_gov_shareholdings_governance_identity_id_fkey; Type: FK CONSTRAINT; Schema: global; Owner: -
 --
 
 ALTER TABLE ONLY global."105_gov_shareholdings"
@@ -3776,7 +3764,7 @@ ALTER TABLE ONLY global."105_gov_shareholdings"
 
 
 --
--- Name: 203_fin_ruleset_lines 203_fin_ruleset_lines_coa_id_fkey; Type: FK CONSTRAINT; Schema: global; Owner: postgres
+-- Name: 203_fin_ruleset_lines 203_fin_ruleset_lines_coa_id_fkey; Type: FK CONSTRAINT; Schema: global; Owner: -
 --
 
 ALTER TABLE ONLY global."203_fin_ruleset_lines"
@@ -3784,7 +3772,7 @@ ALTER TABLE ONLY global."203_fin_ruleset_lines"
 
 
 --
--- Name: 302_evt_primitive_transitions 302_evt_primitive_transitions_coa_id_fkey; Type: FK CONSTRAINT; Schema: global; Owner: postgres
+-- Name: 302_evt_primitive_transitions 302_evt_primitive_transitions_coa_id_fkey; Type: FK CONSTRAINT; Schema: global; Owner: -
 --
 
 ALTER TABLE ONLY global."302_evt_primitive_transitions"
@@ -3792,7 +3780,7 @@ ALTER TABLE ONLY global."302_evt_primitive_transitions"
 
 
 --
--- Name: 602_scen_scenarios 602_scen_scenarios_entity_id_fkey; Type: FK CONSTRAINT; Schema: global; Owner: postgres
+-- Name: 602_scen_scenarios 602_scen_scenarios_entity_id_fkey; Type: FK CONSTRAINT; Schema: global; Owner: -
 --
 
 ALTER TABLE ONLY global."602_scen_scenarios"
@@ -3800,7 +3788,7 @@ ALTER TABLE ONLY global."602_scen_scenarios"
 
 
 --
--- Name: 602_scen_scenarios 602_scen_scenarios_superseded_by_scenario_id_fkey; Type: FK CONSTRAINT; Schema: global; Owner: postgres
+-- Name: 602_scen_scenarios 602_scen_scenarios_superseded_by_scenario_id_fkey; Type: FK CONSTRAINT; Schema: global; Owner: -
 --
 
 ALTER TABLE ONLY global."602_scen_scenarios"
@@ -3808,7 +3796,7 @@ ALTER TABLE ONLY global."602_scen_scenarios"
 
 
 --
--- Name: 201_fin_coa fk_fin_coa_parent; Type: FK CONSTRAINT; Schema: global; Owner: postgres
+-- Name: 201_fin_coa fk_fin_coa_parent; Type: FK CONSTRAINT; Schema: global; Owner: -
 --
 
 ALTER TABLE ONLY global."201_fin_coa"
@@ -3816,7 +3804,7 @@ ALTER TABLE ONLY global."201_fin_coa"
 
 
 --
--- Name: 301_evt_events gd_001_events_commit_id_fk; Type: FK CONSTRAINT; Schema: global; Owner: postgres
+-- Name: 301_evt_events gd_001_events_commit_id_fk; Type: FK CONSTRAINT; Schema: global; Owner: -
 --
 
 ALTER TABLE ONLY global."301_evt_events"
@@ -3824,7 +3812,7 @@ ALTER TABLE ONLY global."301_evt_events"
 
 
 --
--- Name: 301_evt_events gd_001_events_corrective_of_event_fk; Type: FK CONSTRAINT; Schema: global; Owner: postgres
+-- Name: 301_evt_events gd_001_events_corrective_of_event_fk; Type: FK CONSTRAINT; Schema: global; Owner: -
 --
 
 ALTER TABLE ONLY global."301_evt_events"
@@ -3832,7 +3820,7 @@ ALTER TABLE ONLY global."301_evt_events"
 
 
 --
--- Name: 301_evt_events gd_001_events_entity_id_fk; Type: FK CONSTRAINT; Schema: global; Owner: postgres
+-- Name: 301_evt_events gd_001_events_entity_id_fk; Type: FK CONSTRAINT; Schema: global; Owner: -
 --
 
 ALTER TABLE ONLY global."301_evt_events"
@@ -3840,7 +3828,7 @@ ALTER TABLE ONLY global."301_evt_events"
 
 
 --
--- Name: 301_evt_events gd_001_events_event_type_fk; Type: FK CONSTRAINT; Schema: global; Owner: postgres
+-- Name: 301_evt_events gd_001_events_event_type_fk; Type: FK CONSTRAINT; Schema: global; Owner: -
 --
 
 ALTER TABLE ONLY global."301_evt_events"
@@ -3848,7 +3836,7 @@ ALTER TABLE ONLY global."301_evt_events"
 
 
 --
--- Name: 301_evt_events gd_001_events_governance_scope_fk; Type: FK CONSTRAINT; Schema: global; Owner: postgres
+-- Name: 301_evt_events gd_001_events_governance_scope_fk; Type: FK CONSTRAINT; Schema: global; Owner: -
 --
 
 ALTER TABLE ONLY global."301_evt_events"
@@ -3856,7 +3844,7 @@ ALTER TABLE ONLY global."301_evt_events"
 
 
 --
--- Name: 301_evt_events gd_001_events_scenario_id_fk; Type: FK CONSTRAINT; Schema: global; Owner: postgres
+-- Name: 301_evt_events gd_001_events_scenario_id_fk; Type: FK CONSTRAINT; Schema: global; Owner: -
 --
 
 ALTER TABLE ONLY global."301_evt_events"
@@ -3864,7 +3852,7 @@ ALTER TABLE ONLY global."301_evt_events"
 
 
 --
--- Name: 302_evt_primitive_transitions gd_002_primitive_transitions_entity_fk; Type: FK CONSTRAINT; Schema: global; Owner: postgres
+-- Name: 302_evt_primitive_transitions gd_002_primitive_transitions_entity_fk; Type: FK CONSTRAINT; Schema: global; Owner: -
 --
 
 ALTER TABLE ONLY global."302_evt_primitive_transitions"
@@ -3872,7 +3860,7 @@ ALTER TABLE ONLY global."302_evt_primitive_transitions"
 
 
 --
--- Name: 302_evt_primitive_transitions gd_002_primitive_transitions_event_fk; Type: FK CONSTRAINT; Schema: global; Owner: postgres
+-- Name: 302_evt_primitive_transitions gd_002_primitive_transitions_event_fk; Type: FK CONSTRAINT; Schema: global; Owner: -
 --
 
 ALTER TABLE ONLY global."302_evt_primitive_transitions"
@@ -3880,7 +3868,7 @@ ALTER TABLE ONLY global."302_evt_primitive_transitions"
 
 
 --
--- Name: 302_evt_primitive_transitions gd_002_primitive_transitions_scenario_id_fk; Type: FK CONSTRAINT; Schema: global; Owner: postgres
+-- Name: 302_evt_primitive_transitions gd_002_primitive_transitions_scenario_id_fk; Type: FK CONSTRAINT; Schema: global; Owner: -
 --
 
 ALTER TABLE ONLY global."302_evt_primitive_transitions"
@@ -3888,7 +3876,7 @@ ALTER TABLE ONLY global."302_evt_primitive_transitions"
 
 
 --
--- Name: 302_evt_primitive_transitions gd_002_primitive_transitions_type_fk; Type: FK CONSTRAINT; Schema: global; Owner: postgres
+-- Name: 302_evt_primitive_transitions gd_002_primitive_transitions_type_fk; Type: FK CONSTRAINT; Schema: global; Owner: -
 --
 
 ALTER TABLE ONLY global."302_evt_primitive_transitions"
@@ -3896,7 +3884,7 @@ ALTER TABLE ONLY global."302_evt_primitive_transitions"
 
 
 --
--- Name: 202_fin_rulesets gd_003_ruleset_registry_governance_scope_fk; Type: FK CONSTRAINT; Schema: global; Owner: postgres
+-- Name: 202_fin_rulesets gd_003_ruleset_registry_governance_scope_fk; Type: FK CONSTRAINT; Schema: global; Owner: -
 --
 
 ALTER TABLE ONLY global."202_fin_rulesets"
@@ -3904,7 +3892,7 @@ ALTER TABLE ONLY global."202_fin_rulesets"
 
 
 --
--- Name: 104_gov_commits gd_005_commit_records_committing_authority_id_fk; Type: FK CONSTRAINT; Schema: global; Owner: postgres
+-- Name: 104_gov_commits gd_005_commit_records_committing_authority_id_fk; Type: FK CONSTRAINT; Schema: global; Owner: -
 --
 
 ALTER TABLE ONLY global."104_gov_commits"
@@ -3912,7 +3900,7 @@ ALTER TABLE ONLY global."104_gov_commits"
 
 
 --
--- Name: 203_fin_ruleset_lines gd_005_ruleset_lines_entity_1_fk; Type: FK CONSTRAINT; Schema: global; Owner: postgres
+-- Name: 203_fin_ruleset_lines gd_005_ruleset_lines_entity_1_fk; Type: FK CONSTRAINT; Schema: global; Owner: -
 --
 
 ALTER TABLE ONLY global."203_fin_ruleset_lines"
@@ -3920,7 +3908,7 @@ ALTER TABLE ONLY global."203_fin_ruleset_lines"
 
 
 --
--- Name: 203_fin_ruleset_lines gd_005_ruleset_lines_entity_2_fk; Type: FK CONSTRAINT; Schema: global; Owner: postgres
+-- Name: 203_fin_ruleset_lines gd_005_ruleset_lines_entity_2_fk; Type: FK CONSTRAINT; Schema: global; Owner: -
 --
 
 ALTER TABLE ONLY global."203_fin_ruleset_lines"
@@ -3928,7 +3916,7 @@ ALTER TABLE ONLY global."203_fin_ruleset_lines"
 
 
 --
--- Name: 203_fin_ruleset_lines gd_005_ruleset_lines_event_type_fk; Type: FK CONSTRAINT; Schema: global; Owner: postgres
+-- Name: 203_fin_ruleset_lines gd_005_ruleset_lines_event_type_fk; Type: FK CONSTRAINT; Schema: global; Owner: -
 --
 
 ALTER TABLE ONLY global."203_fin_ruleset_lines"
@@ -3936,7 +3924,7 @@ ALTER TABLE ONLY global."203_fin_ruleset_lines"
 
 
 --
--- Name: 206_fin_allocation_rules gd_006_alloc_coa_fk; Type: FK CONSTRAINT; Schema: global; Owner: postgres
+-- Name: 206_fin_allocation_rules gd_006_alloc_coa_fk; Type: FK CONSTRAINT; Schema: global; Owner: -
 --
 
 ALTER TABLE ONLY global."206_fin_allocation_rules"
@@ -3944,7 +3932,7 @@ ALTER TABLE ONLY global."206_fin_allocation_rules"
 
 
 --
--- Name: 206_fin_allocation_rules gd_006_alloc_entity_fk; Type: FK CONSTRAINT; Schema: global; Owner: postgres
+-- Name: 206_fin_allocation_rules gd_006_alloc_entity_fk; Type: FK CONSTRAINT; Schema: global; Owner: -
 --
 
 ALTER TABLE ONLY global."206_fin_allocation_rules"
@@ -3952,7 +3940,7 @@ ALTER TABLE ONLY global."206_fin_allocation_rules"
 
 
 --
--- Name: 206_fin_allocation_rules gd_006_alloc_line_fk; Type: FK CONSTRAINT; Schema: global; Owner: postgres
+-- Name: 206_fin_allocation_rules gd_006_alloc_line_fk; Type: FK CONSTRAINT; Schema: global; Owner: -
 --
 
 ALTER TABLE ONLY global."206_fin_allocation_rules"
@@ -3960,7 +3948,7 @@ ALTER TABLE ONLY global."206_fin_allocation_rules"
 
 
 --
--- Name: 206_fin_allocation_rules gd_006_alloc_project_fk; Type: FK CONSTRAINT; Schema: global; Owner: postgres
+-- Name: 206_fin_allocation_rules gd_006_alloc_project_fk; Type: FK CONSTRAINT; Schema: global; Owner: -
 --
 
 ALTER TABLE ONLY global."206_fin_allocation_rules"
@@ -3968,7 +3956,7 @@ ALTER TABLE ONLY global."206_fin_allocation_rules"
 
 
 --
--- Name: 206_fin_allocation_rules gd_006_alloc_ruleset_fk; Type: FK CONSTRAINT; Schema: global; Owner: postgres
+-- Name: 206_fin_allocation_rules gd_006_alloc_ruleset_fk; Type: FK CONSTRAINT; Schema: global; Owner: -
 --
 
 ALTER TABLE ONLY global."206_fin_allocation_rules"
@@ -3976,7 +3964,7 @@ ALTER TABLE ONLY global."206_fin_allocation_rules"
 
 
 --
--- Name: 101_gov_identities gd_008_governance_identities_created_by_fk; Type: FK CONSTRAINT; Schema: global; Owner: postgres
+-- Name: 101_gov_identities gd_008_governance_identities_created_by_fk; Type: FK CONSTRAINT; Schema: global; Owner: -
 --
 
 ALTER TABLE ONLY global."101_gov_identities"
@@ -3984,7 +3972,7 @@ ALTER TABLE ONLY global."101_gov_identities"
 
 
 --
--- Name: 101_gov_identities gd_008_governance_identities_person_fk; Type: FK CONSTRAINT; Schema: global; Owner: postgres
+-- Name: 101_gov_identities gd_008_governance_identities_person_fk; Type: FK CONSTRAINT; Schema: global; Owner: -
 --
 
 ALTER TABLE ONLY global."101_gov_identities"
@@ -3992,7 +3980,7 @@ ALTER TABLE ONLY global."101_gov_identities"
 
 
 --
--- Name: 203_fin_ruleset_lines gd_009_ruleset_lines_ruleset_fk; Type: FK CONSTRAINT; Schema: global; Owner: postgres
+-- Name: 203_fin_ruleset_lines gd_009_ruleset_lines_ruleset_fk; Type: FK CONSTRAINT; Schema: global; Owner: -
 --
 
 ALTER TABLE ONLY global."203_fin_ruleset_lines"
@@ -4000,7 +3988,7 @@ ALTER TABLE ONLY global."203_fin_ruleset_lines"
 
 
 --
--- Name: 402_ref_inflation_rates gd_014_inflation_rates_currency_fk; Type: FK CONSTRAINT; Schema: global; Owner: postgres
+-- Name: 402_ref_inflation_rates gd_014_inflation_rates_currency_fk; Type: FK CONSTRAINT; Schema: global; Owner: -
 --
 
 ALTER TABLE ONLY global."402_ref_inflation_rates"
@@ -4008,7 +3996,7 @@ ALTER TABLE ONLY global."402_ref_inflation_rates"
 
 
 --
--- Name: 402_ref_inflation_rates gd_014_inflation_rates_rate_reference_fk; Type: FK CONSTRAINT; Schema: global; Owner: postgres
+-- Name: 402_ref_inflation_rates gd_014_inflation_rates_rate_reference_fk; Type: FK CONSTRAINT; Schema: global; Owner: -
 --
 
 ALTER TABLE ONLY global."402_ref_inflation_rates"
@@ -4016,7 +4004,7 @@ ALTER TABLE ONLY global."402_ref_inflation_rates"
 
 
 --
--- Name: 401_ref_exchange_rates gd_015_exchange_rates_base_currency_fk; Type: FK CONSTRAINT; Schema: global; Owner: postgres
+-- Name: 401_ref_exchange_rates gd_015_exchange_rates_base_currency_fk; Type: FK CONSTRAINT; Schema: global; Owner: -
 --
 
 ALTER TABLE ONLY global."401_ref_exchange_rates"
@@ -4024,7 +4012,7 @@ ALTER TABLE ONLY global."401_ref_exchange_rates"
 
 
 --
--- Name: 401_ref_exchange_rates gd_015_exchange_rates_quote_currency_fk; Type: FK CONSTRAINT; Schema: global; Owner: postgres
+-- Name: 401_ref_exchange_rates gd_015_exchange_rates_quote_currency_fk; Type: FK CONSTRAINT; Schema: global; Owner: -
 --
 
 ALTER TABLE ONLY global."401_ref_exchange_rates"
@@ -4032,7 +4020,7 @@ ALTER TABLE ONLY global."401_ref_exchange_rates"
 
 
 --
--- Name: 401_ref_exchange_rates gd_015_exchange_rates_rate_code_fk; Type: FK CONSTRAINT; Schema: global; Owner: postgres
+-- Name: 401_ref_exchange_rates gd_015_exchange_rates_rate_code_fk; Type: FK CONSTRAINT; Schema: global; Owner: -
 --
 
 ALTER TABLE ONLY global."401_ref_exchange_rates"
@@ -4040,7 +4028,7 @@ ALTER TABLE ONLY global."401_ref_exchange_rates"
 
 
 --
--- Name: 201_fin_coa gd_016_coa_account_type_fk; Type: FK CONSTRAINT; Schema: global; Owner: postgres
+-- Name: 201_fin_coa gd_016_coa_account_type_fk; Type: FK CONSTRAINT; Schema: global; Owner: -
 --
 
 ALTER TABLE ONLY global."201_fin_coa"
@@ -4048,7 +4036,7 @@ ALTER TABLE ONLY global."201_fin_coa"
 
 
 --
--- Name: 102_gov_proposals gd_021_proposals_entity_fk; Type: FK CONSTRAINT; Schema: global; Owner: postgres
+-- Name: 102_gov_proposals gd_021_proposals_entity_fk; Type: FK CONSTRAINT; Schema: global; Owner: -
 --
 
 ALTER TABLE ONLY global."102_gov_proposals"
@@ -4056,7 +4044,7 @@ ALTER TABLE ONLY global."102_gov_proposals"
 
 
 --
--- Name: 102_gov_proposals gd_021_proposals_scenario_fk; Type: FK CONSTRAINT; Schema: global; Owner: postgres
+-- Name: 102_gov_proposals gd_021_proposals_scenario_fk; Type: FK CONSTRAINT; Schema: global; Owner: -
 --
 
 ALTER TABLE ONLY global."102_gov_proposals"
@@ -4064,7 +4052,7 @@ ALTER TABLE ONLY global."102_gov_proposals"
 
 
 --
--- Name: 102_gov_proposals gd_021_proposals_superseded_by_fk; Type: FK CONSTRAINT; Schema: global; Owner: postgres
+-- Name: 102_gov_proposals gd_021_proposals_superseded_by_fk; Type: FK CONSTRAINT; Schema: global; Owner: -
 --
 
 ALTER TABLE ONLY global."102_gov_proposals"
@@ -4072,7 +4060,7 @@ ALTER TABLE ONLY global."102_gov_proposals"
 
 
 --
--- Name: 103_gov_delegations gd_022_delegations_delegatee_fk; Type: FK CONSTRAINT; Schema: global; Owner: postgres
+-- Name: 103_gov_delegations gd_022_delegations_delegatee_fk; Type: FK CONSTRAINT; Schema: global; Owner: -
 --
 
 ALTER TABLE ONLY global."103_gov_delegations"
@@ -4080,7 +4068,7 @@ ALTER TABLE ONLY global."103_gov_delegations"
 
 
 --
--- Name: 103_gov_delegations gd_022_delegations_delegator_fk; Type: FK CONSTRAINT; Schema: global; Owner: postgres
+-- Name: 103_gov_delegations gd_022_delegations_delegator_fk; Type: FK CONSTRAINT; Schema: global; Owner: -
 --
 
 ALTER TABLE ONLY global."103_gov_delegations"
@@ -4088,7 +4076,7 @@ ALTER TABLE ONLY global."103_gov_delegations"
 
 
 --
--- Name: 103_gov_delegations gd_022_delegations_entity_fk; Type: FK CONSTRAINT; Schema: global; Owner: postgres
+-- Name: 103_gov_delegations gd_022_delegations_entity_fk; Type: FK CONSTRAINT; Schema: global; Owner: -
 --
 
 ALTER TABLE ONLY global."103_gov_delegations"
@@ -4096,7 +4084,7 @@ ALTER TABLE ONLY global."103_gov_delegations"
 
 
 --
--- Name: 501_hr_arrangements gd_026_tm_arrangement_type_fk; Type: FK CONSTRAINT; Schema: global; Owner: postgres
+-- Name: 501_hr_arrangements gd_026_tm_arrangement_type_fk; Type: FK CONSTRAINT; Schema: global; Owner: -
 --
 
 ALTER TABLE ONLY global."501_hr_arrangements"
@@ -4104,7 +4092,7 @@ ALTER TABLE ONLY global."501_hr_arrangements"
 
 
 --
--- Name: 501_hr_arrangements gd_026_tm_entity_fk; Type: FK CONSTRAINT; Schema: global; Owner: postgres
+-- Name: 501_hr_arrangements gd_026_tm_entity_fk; Type: FK CONSTRAINT; Schema: global; Owner: -
 --
 
 ALTER TABLE ONLY global."501_hr_arrangements"
@@ -4112,7 +4100,7 @@ ALTER TABLE ONLY global."501_hr_arrangements"
 
 
 --
--- Name: 501_hr_arrangements gd_026_tm_person_fk; Type: FK CONSTRAINT; Schema: global; Owner: postgres
+-- Name: 501_hr_arrangements gd_026_tm_person_fk; Type: FK CONSTRAINT; Schema: global; Owner: -
 --
 
 ALTER TABLE ONLY global."501_hr_arrangements"
@@ -4120,7 +4108,7 @@ ALTER TABLE ONLY global."501_hr_arrangements"
 
 
 --
--- Name: 501_hr_arrangements gd_026_tm_position_fk; Type: FK CONSTRAINT; Schema: global; Owner: postgres
+-- Name: 501_hr_arrangements gd_026_tm_position_fk; Type: FK CONSTRAINT; Schema: global; Owner: -
 --
 
 ALTER TABLE ONLY global."501_hr_arrangements"
@@ -4128,7 +4116,7 @@ ALTER TABLE ONLY global."501_hr_arrangements"
 
 
 --
--- Name: 501_hr_arrangements gd_026_tm_project_fk; Type: FK CONSTRAINT; Schema: global; Owner: postgres
+-- Name: 501_hr_arrangements gd_026_tm_project_fk; Type: FK CONSTRAINT; Schema: global; Owner: -
 --
 
 ALTER TABLE ONLY global."501_hr_arrangements"
@@ -4136,7 +4124,7 @@ ALTER TABLE ONLY global."501_hr_arrangements"
 
 
 --
--- Name: 502_hr_positions gd_027_positions_entity_fk; Type: FK CONSTRAINT; Schema: global; Owner: postgres
+-- Name: 502_hr_positions gd_027_positions_entity_fk; Type: FK CONSTRAINT; Schema: global; Owner: -
 --
 
 ALTER TABLE ONLY global."502_hr_positions"
@@ -4144,7 +4132,7 @@ ALTER TABLE ONLY global."502_hr_positions"
 
 
 --
--- Name: 502_hr_positions gd_027_positions_project_fk; Type: FK CONSTRAINT; Schema: global; Owner: postgres
+-- Name: 502_hr_positions gd_027_positions_project_fk; Type: FK CONSTRAINT; Schema: global; Owner: -
 --
 
 ALTER TABLE ONLY global."502_hr_positions"
@@ -4155,5 +4143,5 @@ ALTER TABLE ONLY global."502_hr_positions"
 -- PostgreSQL database dump complete
 --
 
-\unrestrict bDDWb3XiGeN28BMkQpPxveU3fAV9pNMarPNhlV5BZlGk0eGVTd3AcxdJSoQQ4Wq
+\unrestrict MARS
 
